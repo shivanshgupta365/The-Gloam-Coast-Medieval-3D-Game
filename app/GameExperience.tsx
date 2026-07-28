@@ -21,7 +21,7 @@ const initialSnapshot: GameSnapshot = {
 
 const realmNames: Record<RealmId, string> = {
   hub: "Dreamforge",
-  verdant: "Verdant Pulse",
+  verdant: "Lucid Earth",
   ashen: "Ashen Crown",
   neon: "Neon Rift",
   finale: "Convergence",
@@ -45,6 +45,7 @@ function formatTime(seconds: number) {
 export function GameExperience() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<FracturedRealmsEngine | null>(null);
+  const controlsPausedGameRef = useRef(false);
   const [snapshot, setSnapshot] = useState(initialSnapshot);
   const [loading, setLoading] = useState(true);
   const [loadProgress, setLoadProgress] = useState(8);
@@ -117,6 +118,10 @@ export function GameExperience() {
     };
   }, []);
 
+  useEffect(() => {
+    engineRef.current?.setInputBlocked(labOpen || controlsOpen);
+  }, [labOpen, controlsOpen]);
+
   const completed = useMemo(
     () =>
       ["verdant", "ashen", "neon"].filter((realm) =>
@@ -135,6 +140,18 @@ export function GameExperience() {
 
   const startGame = () => {
     engineRef.current?.beginCampaign();
+  };
+
+  const openControls = () => {
+    controlsPausedGameRef.current = snapshot.phase === "playing";
+    if (controlsPausedGameRef.current) engineRef.current?.togglePause();
+    setControlsOpen(true);
+  };
+
+  const closeControls = () => {
+    setControlsOpen(false);
+    if (controlsPausedGameRef.current) engineRef.current?.togglePause();
+    controlsPausedGameRef.current = false;
   };
 
   const isMenu = snapshot.phase === "menu";
@@ -206,8 +223,8 @@ export function GameExperience() {
             One <em>fracture.</em>
           </h1>
           <p className="menu-copy">
-            Restore a living wilderness, survive a cursed citadel and ride a
-            storm through a neon megastructure.
+            Cross a physically lit living frontier, survive a cursed citadel
+            and ride a storm through a neon megastructure.
           </p>
           <div className="menu-actions">
             <button
@@ -231,7 +248,7 @@ export function GameExperience() {
               <span className="realm-swatch verdant-swatch" />
               <div>
                 <small>01</small>
-                <strong>Verdant Pulse</strong>
+                <strong>Lucid Earth</strong>
               </div>
             </article>
             <article>
@@ -265,7 +282,7 @@ export function GameExperience() {
           </p>
           <div className="mobile-tech">
             <span>WebGPU / WebGL 2</span>
-            <span>Three procedural realms</span>
+            <span>Realism world + two fractured realms</span>
             <span>Adaptive graphics</span>
           </div>
         </section>
@@ -355,7 +372,7 @@ export function GameExperience() {
             <span>
               <kbd>P</kbd> photo
             </span>
-            <button onClick={() => setControlsOpen(true)}>All controls</button>
+            <button onClick={openControls}>All controls</button>
           </div>
         </>
       )}
@@ -568,7 +585,7 @@ export function GameExperience() {
                 <h2>Controls</h2>
               </div>
               <button
-                onClick={() => setControlsOpen(false)}
+                onClick={closeControls}
                 aria-label="Close controls"
               >
                 ×

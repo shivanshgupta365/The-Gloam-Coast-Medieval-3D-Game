@@ -1,8 +1,21 @@
 "use client";
 
 import * as THREE from "three/webgpu";
-import { pass } from "three/tsl";
+import {
+  float,
+  mrt,
+  nodeObject,
+  normalView,
+  output,
+  pass,
+  perspectiveDepthToViewZ,
+  uniform,
+  vec3,
+  vec4,
+} from "three/tsl";
 import { bloom } from "three/addons/tsl/display/BloomNode.js";
+import { ao } from "three/addons/tsl/display/GTAONode.js";
+import { dof } from "three/addons/tsl/display/DepthOfFieldNode.js";
 import {
   NEON_GATES,
   PORTAL_POSITIONS,
@@ -10,6 +23,19 @@ import {
   GameSimulation,
 } from "./simulation";
 import { InputController } from "./input";
+import {
+  buildRealismWorld,
+  realismTerrainHeight,
+  type RealismWorldRuntime,
+} from "./realism-world";
+import {
+  animateEnemy,
+  animatePlayer,
+  animateWildlife,
+  buildEnemy as buildEnemyCharacter,
+  buildPlayer as buildPlayerCharacter,
+  buildWildlife as buildWildlifeCharacter,
+} from "./character-models";
 import {
   AdaptiveQualityController,
   createQualitySettings,
@@ -43,15 +69,14 @@ interface QualityStorage {
 
 const REALM_LABELS: Record<RealmId, string> = {
   hub: "DREAMFORGE",
-  verdant: "VERDANT PULSE",
+  verdant: "LUCID EARTH · REALISM",
   ashen: "ASHEN CROWN",
   neon: "NEON RIFT",
   finale: "CONVERGENCE",
 };
 
-const tmpObject = new THREE.Object3D();
 const tmpVector = new THREE.Vector3();
-const clock = new THREE.Clock();
+const PLAYER_VISUAL_FLOOR_OFFSET = 0.95;
 
 function seededRandom(seed: number) {
   let value = seed >>> 0;
@@ -62,6 +87,7 @@ function seededRandom(seed: number) {
 }
 
 function disposeObject(root: THREE.Object3D) {
+  const textures = new Set<THREE.Texture>();
   root.traverse((child) => {
     const mesh = child as THREE.Mesh;
     if (mesh.geometry) mesh.geometry.dispose();
@@ -69,9 +95,15 @@ function disposeObject(root: THREE.Object3D) {
       | THREE.Material
       | THREE.Material[]
       | undefined;
-    if (Array.isArray(material)) material.forEach((entry) => entry.dispose());
-    else material?.dispose();
+    const materials = Array.isArray(material) ? material : material ? [material] : [];
+    for (const entry of materials) {
+      for (const value of Object.values(entry)) {
+        if (value instanceof THREE.Texture) textures.add(value);
+      }
+      entry.dispose();
+    }
   });
+  textures.forEach((texture) => texture.dispose());
 }
 
 function standardMaterial(
@@ -94,7 +126,7 @@ function standardMaterial(
     roughness: options.roughness ?? 0.65,
     transparent: options.transparent ?? false,
     opacity: options.opacity ?? 1,
-    side: options.side,
+    ...(options.side === undefined ? {} : { side: options.side }),
   });
 }
 
@@ -104,8 +136,19 @@ export class FracturedRealmsEngine {
   private renderer!: THREE.WebGPURenderer;
   private scene = new THREE.Scene();
   private camera = new THREE.PerspectiveCamera(58, 1, 0.08, 500);
+  private timer = new THREE.Timer();
   private pipeline: THREE.RenderPipeline | null = null;
+  private photoPipeline: THREE.RenderPipeline | null = null;
   private bloomNode: ReturnType<typeof bloom> | null = null;
+  private photoBloomNode: ReturnType<typeof bloom> | null = null;
+  private ambientDepthStrength: { value: number } | null = null;
+  private ambientOcclusion: {
+    resolutionScale: number;
+    radius: { value: number };
+    distanceFallOff: { value: number };
+    thickness: { value: number };
+    samples: { value: number };
+  } | null = null;
   private simulation = new GameSimulation();
   private input = new InputController();
   private quality: GraphicsSettings;
@@ -113,7 +156,9 @@ export class FracturedRealmsEngine {
   private adaptive = new AdaptiveQualityController();
   private worldRoot = new THREE.Group();
   private player = new THREE.Group();
+  private playerCharacter!: THREE.Group;
   private vehicle = new THREE.Group();
+  private realismWorld: RealismWorldRuntime | null = null;
   private enemyMeshes = new Map<string, THREE.Group>();
   private animated: AnimatedMesh[] = [];
   private currentRealm: RealmId | null = null;
@@ -136,6 +181,8 @@ export class FracturedRealmsEngine {
   private rapier: RapierModule | null = null;
   private physicsWorld: RapierWorld | null = null;
   private physicsBody: RapierRigidBody | null = null;
+  private attackAnimation = 0;
+  private inputBlocked = false;
   private destroyed = false;
 
   private constructor(canvas: HTMLCanvasElement, callbacks: EngineCallbacks) {
@@ -144,7 +191,8 @@ export class FracturedRealmsEngine {
     const saved = this.loadPreferences();
     this.quality = createQualitySettings(saved.preset ?? "auto");
     this.scene.add(this.worldRoot, this.player, this.vehicle);
-    this.player.add(this.buildPlayer());
+    this.playerCharacter = this.buildPlayer();
+    this.player.add(this.playerCharacter);
     this.vehicle.add(this.buildVehicle());
     this.vehicle.visible = false;
   }
@@ -157,6 +205,7 @@ export class FracturedRealmsEngine {
 
   private async initialize() {
     try {
+      this.timer.connect(document);
       const [backend] = await Promise.all([
         this.initializeRenderer(),
         this.initializePhysics(),
@@ -210,16 +259,72 @@ export class FracturedRealmsEngine {
         .backend?.constructor?.name ?? "";
     const backend: PerformanceSnapshot["backend"] =
       backendName.toLowerCase().includes("webgpu") ? "WebGPU" : "WebGL 2";
+    const device = (
+      this.renderer as unknown as {
+        backend?: { device?: { lost?: Promise<{ message?: string }> } };
+      }
+    ).backend?.device;
+    void device?.lost?.then((info) => {
+      if (this.destroyed) return;
+      this.renderer.setAnimationLoop(null);
+      this.callbacks.onError(
+        `The ${backend} graphics device was lost${info.message ? `: ${info.message}` : ""}. Reload safely to rebuild the realm.`,
+      );
+    });
 
     try {
       const scenePass = pass(this.scene, this.camera);
+      scenePass.setMRT(
+        mrt({
+          output,
+          normal: normalView,
+        }),
+      );
       const sceneColor = scenePass.getTextureNode("output");
-      this.bloomNode = bloom(sceneColor, 0.48, 0.22, 0.84);
+      const sceneNormal = scenePass.getTextureNode("normal");
+      const sceneDepth = scenePass.getTextureNode("depth");
+      const ambientOcclusion = ao(sceneDepth, sceneNormal, this.camera);
+      ambientOcclusion.resolutionScale = 0.5;
+      ambientOcclusion.radius.value = 0.34;
+      ambientOcclusion.distanceFallOff.value = 0.82;
+      ambientOcclusion.thickness.value = 1.25;
+      ambientOcclusion.samples.value = 12;
+      const ambientDepthStrength = uniform(1);
+      const ambientFactor = float(1)
+        .sub(ambientDepthStrength)
+        .add(ambientOcclusion.getTextureNode().r.mul(ambientDepthStrength));
+      const shadedColor = sceneColor.mul(vec4(vec3(ambientFactor), 1));
+      this.bloomNode = bloom(shadedColor, 0.48, 0.22, 0.84);
       this.pipeline = new THREE.RenderPipeline(this.renderer);
-      this.pipeline.outputNode = sceneColor.add(this.bloomNode);
+      this.pipeline.outputNode = shadedColor.add(this.bloomNode);
+      const viewZ = perspectiveDepthToViewZ(
+        sceneDepth,
+        float(this.camera.near),
+        float(this.camera.far),
+      );
+      const photoDepth = nodeObject(
+        dof(shadedColor, viewZ, 8.5, 4.2, 1.25),
+      ) as unknown as typeof shadedColor;
+      this.photoBloomNode = bloom(photoDepth, 0.34, 0.18, 0.82);
+      this.photoPipeline = new THREE.RenderPipeline(this.renderer);
+      this.photoPipeline.outputNode = photoDepth.add(this.photoBloomNode);
+      this.ambientDepthStrength = ambientDepthStrength as unknown as {
+        value: number;
+      };
+      this.ambientOcclusion = ambientOcclusion as unknown as {
+        resolutionScale: number;
+        radius: { value: number };
+        distanceFallOff: { value: number };
+        thickness: { value: number };
+        samples: { value: number };
+      };
     } catch {
       this.pipeline = null;
+      this.photoPipeline = null;
       this.bloomNode = null;
+      this.photoBloomNode = null;
+      this.ambientDepthStrength = null;
+      this.ambientOcclusion = null;
     }
 
     this.applyQuality();
@@ -264,6 +369,7 @@ export class FracturedRealmsEngine {
   }
 
   beginCampaign() {
+    this.input.reset();
     this.simulation.begin();
     this.cinematicTour = false;
     this.idleElapsed = 0;
@@ -272,6 +378,7 @@ export class FracturedRealmsEngine {
   }
 
   togglePause() {
+    this.input.reset();
     const phase = this.simulation.state.phase;
     if (phase === "playing") {
       this.simulation.setPhase("paused");
@@ -285,6 +392,7 @@ export class FracturedRealmsEngine {
   }
 
   togglePhotoMode() {
+    this.input.reset();
     const phase = this.simulation.state.phase;
     if (phase === "playing") {
       this.simulation.setPhase("photo");
@@ -314,6 +422,7 @@ export class FracturedRealmsEngine {
   }
 
   restart() {
+    this.input.reset();
     this.simulation.resetCampaign();
     this.buildRealm("hub");
     this.emitSnapshot(true);
@@ -333,10 +442,12 @@ export class FracturedRealmsEngine {
       features: { ...this.quality.features, [feature]: enabled },
     };
     this.applyQuality();
+    if (feature === "particles") this.rebuildParticlesIfNeeded();
     this.emitSnapshot(true);
   }
 
   jumpToRealm(realm: RealmId) {
+    this.input.reset();
     this.simulation.setPhase("playing");
     this.simulation.enterRealm(realm, true);
     this.buildRealm(realm);
@@ -344,7 +455,7 @@ export class FracturedRealmsEngine {
   }
 
   captureFrame() {
-    this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
     this.canvas.toBlob((blob) => {
       if (!blob) return;
       const url = URL.createObjectURL(blob);
@@ -356,9 +467,19 @@ export class FracturedRealmsEngine {
     }, "image/png");
   }
 
+  setInputBlocked(blocked: boolean) {
+    this.inputBlocked = blocked;
+    this.input.reset();
+    this.pointerDown = false;
+    if (blocked && document.pointerLockElement === this.canvas) {
+      document.exitPointerLock();
+    }
+  }
+
   destroy() {
     this.destroyed = true;
     this.renderer.setAnimationLoop(null);
+    this.timer.dispose();
     this.detachEvents();
     this.input.detach();
     disposeObject(this.worldRoot);
@@ -370,7 +491,8 @@ export class FracturedRealmsEngine {
 
   private animate = () => {
     if (this.destroyed) return;
-    const rawDelta = Math.min(clock.getDelta(), 0.05);
+    this.timer.update();
+    const rawDelta = Math.min(this.timer.getDelta(), 0.05);
     this.frameSamples.push(rawDelta * 1000);
     if (this.frameSamples.length > 120) this.frameSamples.shift();
     this.sampleElapsed += rawDelta;
@@ -396,8 +518,8 @@ export class FracturedRealmsEngine {
     this.updateVisuals(rawDelta);
     this.updateCamera(rawDelta);
 
-    if (this.pipeline && this.quality.features.bloom) this.pipeline.render();
-    else this.renderer.render(this.scene, this.camera);
+    this.renderer.info.reset();
+    this.renderFrame();
 
     if (this.sampleElapsed >= 0.5) {
       const avg =
@@ -405,7 +527,7 @@ export class FracturedRealmsEngine {
         Math.max(1, this.frameSamples.length);
       this.performance.frameTime = Math.round(avg * 10) / 10;
       this.performance.fps = Math.round(1000 / Math.max(1, avg));
-      this.performance.drawCalls = this.renderer.info.render.calls;
+      this.performance.drawCalls = this.renderer.info.render.drawCalls;
       this.performance.triangles = this.renderer.info.render.triangles;
       this.performance.renderScale = this.quality.renderScale;
       this.sampleElapsed = 0;
@@ -427,11 +549,41 @@ export class FracturedRealmsEngine {
     }
   };
 
+  private renderFrame() {
+    if (
+      this.photoPipeline &&
+      this.simulation.state.phase === "photo" &&
+      this.quality.features.depthOfField
+    ) {
+      this.photoPipeline.render();
+    } else if (
+      this.pipeline &&
+      (this.quality.features.bloom || this.quality.features.ambientDepth)
+    ) {
+      this.pipeline.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
+
   private fixedUpdate(delta: number) {
     const state = this.simulation.state;
-    if (this.input.consume("pause")) this.togglePause();
-    if (this.input.consume("photo")) this.togglePhotoMode();
-    if (this.input.consume("reset")) this.restart();
+    if (this.inputBlocked) {
+      if (state.phase === "playing") this.simulation.update(delta);
+      return;
+    }
+    if (this.input.consume("pause")) {
+      this.togglePause();
+      return;
+    }
+    if (this.input.consume("photo")) {
+      this.togglePhotoMode();
+      return;
+    }
+    if (this.input.consume("reset")) {
+      this.restart();
+      return;
+    }
 
     if (
       state.realm === "finale" &&
@@ -451,13 +603,19 @@ export class FracturedRealmsEngine {
       return;
     }
 
-    if (state.phase !== "playing") return;
+    if (state.phase !== "playing") {
+      this.input.reset();
+      return;
+    }
 
     if (this.currentRealm !== state.realm) this.buildRealm(state.realm);
 
     if (this.input.consume("interact")) this.simulation.interact();
     if (this.input.consume("vehicle")) this.simulation.toggleVehicle();
-    if (this.input.consume("attack")) this.simulation.attack(false);
+    if (this.input.consume("attack")) {
+      this.simulation.attack(false);
+      this.attackAnimation = 1;
+    }
     if (this.input.consume("pulse")) this.simulation.attack(true);
 
     const horizontal =
@@ -522,9 +680,30 @@ export class FracturedRealmsEngine {
   private updateVisuals(delta: number) {
     const elapsed = this.simulation.state.elapsed + this.tourElapsed;
     const state = this.simulation.state;
-    this.player.position.set(state.player.x, state.player.y, state.player.z);
+    this.attackAnimation = Math.max(0, this.attackAnimation - delta * 3.2);
+    this.realismWorld?.update(delta, elapsed);
+    this.player.position.set(
+      state.player.x,
+      state.player.y - PLAYER_VISUAL_FLOOR_OFFSET,
+      state.player.z,
+    );
     this.player.rotation.y = state.playerYaw;
     this.player.visible = state.realm !== "neon" || !state.inVehicle;
+    const locomotion =
+      state.phase === "playing" &&
+      !state.inVehicle &&
+      (this.input.isHeld("forward") ||
+        this.input.isHeld("backward") ||
+        this.input.isHeld("left") ||
+        this.input.isHeld("right"))
+        ? this.input.isHeld("sprint")
+          ? 1
+          : 0.64
+        : 0;
+    animatePlayer(this.playerCharacter, elapsed, {
+      locomotion,
+      attack: this.attackAnimation,
+    });
 
     this.vehicle.visible = state.realm === "neon";
     this.vehicle.position.set(
@@ -563,6 +742,7 @@ export class FracturedRealmsEngine {
         entry.object.position.x += Math.sin(t) * delta * 0.8;
         entry.object.rotation.y += delta * 1.8;
       } else {
+        animateWildlife(entry.object, elapsed + entry.offset);
         entry.object.position.x += Math.cos(t) * delta * 1.8;
         entry.object.position.z += Math.sin(t * 0.8) * delta * 1.2;
         entry.object.rotation.y = -t;
@@ -580,6 +760,7 @@ export class FracturedRealmsEngine {
       mesh.visible = enemy.active;
       mesh.position.set(enemy.position.x, enemy.position.y, enemy.position.z);
       mesh.lookAt(state.player.x, enemy.position.y, state.player.z);
+      animateEnemy(mesh, elapsed);
       const core = mesh.getObjectByName("core") as THREE.Mesh | undefined;
       if (core) {
         core.scale.setScalar(
@@ -592,6 +773,9 @@ export class FracturedRealmsEngine {
       this.worldRoot.rotation.y += delta * 0.035;
       this.renderer.toneMappingExposure =
         1.15 + Math.sin(this.finaleElapsed * 0.5) * 0.16;
+    } else if (state.realm === "verdant") {
+      this.renderer.toneMappingExposure =
+        this.quality.preset === "performance" ? 1.08 : 1.24;
     } else {
       this.renderer.toneMappingExposure =
         this.quality.preset === "performance" ? 1 : 1.08;
@@ -636,6 +820,7 @@ export class FracturedRealmsEngine {
   }
 
   private buildRealm(realm: RealmId) {
+    this.realismWorld = null;
     disposeObject(this.worldRoot);
     this.scene.remove(this.worldRoot);
     this.worldRoot = new THREE.Group();
@@ -652,6 +837,7 @@ export class FracturedRealmsEngine {
     else this.buildNeon();
 
     if (!this.quality.features.fog) this.scene.fog = null;
+    this.applyQuality();
   }
 
   private addBaseLighting(
@@ -810,104 +996,10 @@ export class FracturedRealmsEngine {
   }
 
   private buildVerdant() {
-    this.scene.background = new THREE.Color(0x071b24);
-    this.scene.fog = new THREE.FogExp2(0x1a5b52, 0.013);
-    this.addBaseLighting(0xb4ffdc, 0x102e2a, 2.75);
-    this.worldRoot.add(this.buildSky(0x278d86, 0x071321));
-    this.worldRoot.add(this.buildStars(260, 74, 0xb7ffe4));
-
-    const terrain = new THREE.PlaneGeometry(115, 115, 72, 72);
-    const positions = terrain.attributes.position;
-    const colors: number[] = [];
-    const low = new THREE.Color(0x12382c);
-    const high = new THREE.Color(0x4f8d4a);
-    for (let index = 0; index < positions.count; index += 1) {
-      const x = positions.getX(index);
-      const y = positions.getY(index);
-      const height =
-        Math.sin(x * 0.12) * 1.15 +
-        Math.cos(y * 0.09) * 1.05 +
-        Math.sin((x + y) * 0.045) * 1.6;
-      positions.setZ(index, height);
-      const color = low.clone().lerp(high, THREE.MathUtils.clamp((height + 3) / 6, 0, 1));
-      colors.push(color.r, color.g, color.b);
-    }
-    terrain.setAttribute(
-      "color",
-      new THREE.Float32BufferAttribute(colors, 3),
-    );
-    terrain.computeVertexNormals();
-    terrain.rotateX(-Math.PI / 2);
-    const ground = new THREE.Mesh(
-      terrain,
-      new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.92,
-        metalness: 0,
-      }),
-    );
-    ground.receiveShadow = true;
-    this.worldRoot.add(ground);
-
-    const water = new THREE.Mesh(
-      new THREE.CircleGeometry(26, 96),
-      standardMaterial(0x2cb9c5, {
-        emissive: 0x063c59,
-        emissiveIntensity: 1.4,
-        metalness: 0.35,
-        roughness: 0.12,
-        transparent: true,
-        opacity: 0.68,
-      }),
-    );
-    water.rotation.x = -Math.PI / 2;
-    water.position.set(5, 0.18, -32);
-    this.worldRoot.add(water);
-    this.animated.push({
-      object: water,
-      kind: "pulse",
-      baseY: 0.18,
-      speed: 0.35,
-      offset: 0,
-    });
-
-    const random = seededRandom(1337);
-    const treeCount = Math.floor(this.quality.particleBudget / 5.2);
-    const trunks = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.18, 0.42, 4.2, 7),
-      standardMaterial(0x3b241a, { roughness: 0.94 }),
-      treeCount,
-    );
-    const crowns = new THREE.InstancedMesh(
-      new THREE.IcosahedronGeometry(1.5, 1),
-      standardMaterial(0x2b7d48, {
-        emissive: 0x092718,
-        emissiveIntensity: 0.8,
-        roughness: 0.8,
-      }),
-      treeCount,
-    );
-    for (let index = 0; index < treeCount; index += 1) {
-      const angle = random() * Math.PI * 2;
-      const radius = 12 + random() * 43;
-      const x = Math.cos(angle) * radius;
-      const z = Math.sin(angle) * radius;
-      const y = this.floorHeight("verdant", x, z);
-      const scale = 0.7 + random() * 1.25;
-      tmpObject.position.set(x, y + 1.6 * scale, z);
-      tmpObject.rotation.set(0, random() * Math.PI, (random() - 0.5) * 0.08);
-      tmpObject.scale.set(scale, scale, scale);
-      tmpObject.updateMatrix();
-      trunks.setMatrixAt(index, tmpObject.matrix);
-      tmpObject.position.y = y + 4.2 * scale;
-      tmpObject.scale.set(scale, scale * (0.85 + random() * 0.35), scale);
-      tmpObject.updateMatrix();
-      crowns.setMatrixAt(index, tmpObject.matrix);
-    }
-    trunks.castShadow = true;
-    trunks.receiveShadow = true;
-    crowns.castShadow = true;
-    this.worldRoot.add(trunks, crowns);
+    this.scene.background = new THREE.Color(0x9bc3d1);
+    this.scene.fog = new THREE.FogExp2(0xc4d9d5, 0.0072);
+    this.realismWorld = buildRealismWorld(this.quality);
+    this.worldRoot.add(this.realismWorld.group);
 
     for (const [index, target] of VERDANT_TARGETS.entries()) {
       const beacon = this.buildBeacon(index);
@@ -926,25 +1018,29 @@ export class FracturedRealmsEngine {
       });
     }
 
-    for (let index = 0; index < 7; index += 1) {
-      const bird = this.buildWildlife(0x9dffd8);
-      bird.position.set(-15 + index * 5, 10 + (index % 3) * 2, -18 - index * 3);
+    for (let index = 0; index < 11; index += 1) {
+      const bird = this.buildWildlife(index % 3 === 0 ? 0xfff4d1 : 0x243532);
+      bird.position.set(
+        -28 + index * 5.4,
+        13 + (index % 4) * 1.5,
+        -12 - index * 3.1,
+      );
       this.worldRoot.add(bird);
       this.animated.push({
         object: bird,
         kind: "wildlife",
         baseY: bird.position.y,
-        speed: 0.3 + index * 0.025,
+        speed: 0.22 + index * 0.018,
         offset: index,
       });
     }
 
     this.worldRoot.add(
       this.buildParticleField(
-        this.quality.particleBudget,
-        52,
-        0x9bffbe,
-        0.12,
+        Math.floor(this.quality.particleBudget * 0.72),
+        58,
+        0xf0ffd0,
+        0.085,
       ),
     );
   }
@@ -1152,39 +1248,7 @@ export class FracturedRealmsEngine {
   }
 
   private buildPlayer() {
-    const group = new THREE.Group();
-    const suit = standardMaterial(0x12172a, {
-      metalness: 0.68,
-      roughness: 0.28,
-    });
-    const energy = standardMaterial(0xb8f5ff, {
-      emissive: 0x2dc8ff,
-      emissiveIntensity: 5,
-      metalness: 0.3,
-      roughness: 0.12,
-    });
-    const body = new THREE.Mesh(
-      new THREE.CapsuleGeometry(0.48, 1.1, 8, 16),
-      suit,
-    );
-    body.position.y = 1.15;
-    body.castShadow = true;
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.38, 24, 16), suit);
-    head.position.y = 2.25;
-    head.castShadow = true;
-    const visor = new THREE.Mesh(
-      new THREE.SphereGeometry(0.31, 20, 12, 0, Math.PI * 2, 0, Math.PI * 0.52),
-      energy,
-    );
-    visor.position.set(0, 2.27, -0.18);
-    visor.rotation.x = -0.18;
-    const core = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.16, 1),
-      energy,
-    );
-    core.position.set(0, 1.45, -0.48);
-    group.add(body, head, visor, core);
-    return group;
+    return buildPlayerCharacter();
   }
 
   private buildVehicle() {
@@ -1289,27 +1353,7 @@ export class FracturedRealmsEngine {
   }
 
   private buildWildlife(color: THREE.ColorRepresentation) {
-    const group = new THREE.Group();
-    const material = standardMaterial(color, {
-      emissive: color,
-      emissiveIntensity: 2.6,
-      transparent: true,
-      opacity: 0.75,
-      roughness: 0.3,
-      side: THREE.DoubleSide,
-    });
-    const left = new THREE.Mesh(
-      new THREE.CircleGeometry(0.45, 3, 0, Math.PI),
-      material,
-    );
-    left.rotation.y = Math.PI / 2;
-    left.rotation.z = -0.3;
-    left.position.x = -0.32;
-    const right = left.clone();
-    right.rotation.z = 0.3;
-    right.position.x = 0.32;
-    group.add(left, right);
-    return group;
+    return buildWildlifeCharacter(color);
   }
 
   private buildTower(index: number) {
@@ -1373,39 +1417,7 @@ export class FracturedRealmsEngine {
   }
 
   private buildEnemy(boss: boolean) {
-    const group = new THREE.Group();
-    const armor = standardMaterial(boss ? 0x33101a : 0x201019, {
-      metalness: 0.65,
-      roughness: 0.34,
-      emissive: boss ? 0x3b0614 : 0x12050a,
-      emissiveIntensity: boss ? 1.5 : 0.8,
-    });
-    const coreMaterial = standardMaterial(boss ? 0xffb25a : 0xff596d, {
-      emissive: boss ? 0xff3d00 : 0xff173e,
-      emissiveIntensity: boss ? 9 : 6,
-      metalness: 0.2,
-      roughness: 0.12,
-    });
-    const body = new THREE.Mesh(
-      new THREE.ConeGeometry(boss ? 1.7 : 0.85, boss ? 4.8 : 2.8, 8),
-      armor,
-    );
-    body.position.y = boss ? 1.2 : 0.7;
-    body.castShadow = true;
-    const core = new THREE.Mesh(
-      new THREE.OctahedronGeometry(boss ? 0.65 : 0.35, 1),
-      coreMaterial,
-    );
-    core.name = "core";
-    core.position.set(0, boss ? 2.2 : 1.35, -0.6);
-    const crown = new THREE.Mesh(
-      new THREE.TorusGeometry(boss ? 1.3 : 0.62, 0.09, 8, 32),
-      coreMaterial,
-    );
-    crown.position.y = boss ? 3.9 : 2.3;
-    crown.rotation.x = Math.PI / 2;
-    group.add(body, core, crown);
-    return group;
+    return buildEnemyCharacter(boss);
   }
 
   private buildDrone(index: number) {
@@ -1511,7 +1523,7 @@ export class FracturedRealmsEngine {
         color,
         size,
         transparent: true,
-        opacity: this.quality.features.particles ? 0.78 : 0.15,
+        opacity: this.quality.features.particles ? 0.78 : 0,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
       }),
@@ -1528,11 +1540,7 @@ export class FracturedRealmsEngine {
 
   private floorHeight(realm: RealmId, x: number, z: number) {
     if (realm === "verdant") {
-      const terrainHeight =
-        Math.sin(x * 0.12) * 1.15 +
-        Math.cos((-z) * 0.09) * 1.05 +
-        Math.sin((x - z) * 0.045) * 1.6;
-      return Math.max(0.9, terrainHeight + 1.05);
+      return realismTerrainHeight(x, z) + 1.05;
     }
     return realm === "neon" ? 1 : 1.05;
   }
@@ -1547,13 +1555,41 @@ export class FracturedRealmsEngine {
     this.renderer.shadowMap.enabled = true;
     if (this.bloomNode) {
       this.bloomNode.strength.value = this.quality.features.bloom
-        ? this.quality.preset === "ultra"
-          ? 0.62
-          : 0.44
+        ? this.currentRealm === "verdant"
+          ? this.quality.preset === "ultra"
+            ? 0.38
+            : 0.28
+          : this.quality.preset === "ultra"
+            ? 0.62
+            : 0.44
         : 0;
       this.bloomNode.radius.value =
         this.quality.preset === "performance" ? 0.12 : 0.22;
     }
+    if (this.photoBloomNode) {
+      this.photoBloomNode.strength.value = this.quality.features.bloom
+        ? this.currentRealm === "verdant"
+          ? 0.2
+          : 0.32
+        : 0;
+      this.photoBloomNode.radius.value = 0.18;
+    }
+    if (this.ambientDepthStrength) {
+      this.ambientDepthStrength.value = this.quality.features.ambientDepth
+        ? this.quality.preset === "ultra"
+          ? 0.92
+          : 0.74
+        : 0;
+    }
+    if (this.ambientOcclusion) {
+      this.ambientOcclusion.resolutionScale =
+        this.quality.preset === "ultra" ? 0.66 : 0.5;
+      this.ambientOcclusion.samples.value =
+        this.quality.preset === "ultra" ? 16 : 10;
+      this.ambientOcclusion.radius.value =
+        this.currentRealm === "verdant" ? 0.42 : 0.3;
+    }
+    this.realismWorld?.setReflections(this.quality.features.reflections);
     if (this.quality.features.fog) {
       if (!this.scene.fog) {
         this.scene.fog = new THREE.FogExp2(0x050817, 0.012);
@@ -1577,10 +1613,8 @@ export class FracturedRealmsEngine {
   };
 
   private onPointerMove = (event: PointerEvent) => {
-    if (
-      this.simulation.state.phase === "paused" ||
-      this.simulation.state.phase === "results"
-    ) {
+    const phase = this.simulation.state.phase;
+    if (this.inputBlocked || (phase !== "playing" && phase !== "photo")) {
       return;
     }
     let movementX = event.movementX;
@@ -1603,20 +1637,20 @@ export class FracturedRealmsEngine {
   };
 
   private onPointerDown = (event: PointerEvent) => {
+    if (this.inputBlocked || this.simulation.state.phase !== "playing") return;
     this.pointerDown = true;
     this.lastPointerX = event.clientX;
     this.lastPointerY = event.clientY;
     this.markInput();
-    if (this.simulation.state.phase === "playing") {
-      if (event.button === 0 && this.simulation.state.realm === "ashen") {
-        this.simulation.attack(false);
-      }
-      if (
-        document.pointerLockElement !== this.canvas &&
-        event.pointerType !== "touch"
-      ) {
-        this.canvas.requestPointerLock().catch(() => undefined);
-      }
+    if (event.button === 0 && this.simulation.state.realm === "ashen") {
+      this.simulation.attack(false);
+      this.attackAnimation = 1;
+    }
+    if (
+      document.pointerLockElement !== this.canvas &&
+      event.pointerType !== "touch"
+    ) {
+      this.canvas.requestPointerLock().catch(() => undefined);
     }
   };
 
@@ -1626,6 +1660,8 @@ export class FracturedRealmsEngine {
 
   private onWheel = (event: WheelEvent) => {
     event.preventDefault();
+    const phase = this.simulation.state.phase;
+    if (this.inputBlocked || (phase !== "playing" && phase !== "photo")) return;
     const capped = THREE.MathUtils.clamp(event.deltaY, -80, 80);
     this.cameraDistance = THREE.MathUtils.clamp(
       this.cameraDistance + capped * 0.014,
@@ -1637,6 +1673,15 @@ export class FracturedRealmsEngine {
 
   private onContextMenu = (event: Event) => event.preventDefault();
 
+  private onContextLost = (event: Event) => {
+    event.preventDefault();
+    if (this.destroyed) return;
+    this.renderer.setAnimationLoop(null);
+    this.callbacks.onError(
+      "The graphics context was lost. Reload safely to rebuild the active realm.",
+    );
+  };
+
   private onCanvasKeyDown = () => this.markInput();
 
   private attachEvents() {
@@ -1647,6 +1692,7 @@ export class FracturedRealmsEngine {
     this.canvas.addEventListener("pointerdown", this.onPointerDown);
     this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
     this.canvas.addEventListener("contextmenu", this.onContextMenu);
+    this.canvas.addEventListener("webglcontextlost", this.onContextLost);
   }
 
   private detachEvents() {
@@ -1657,6 +1703,7 @@ export class FracturedRealmsEngine {
     this.canvas.removeEventListener("pointerdown", this.onPointerDown);
     this.canvas.removeEventListener("wheel", this.onWheel);
     this.canvas.removeEventListener("contextmenu", this.onContextMenu);
+    this.canvas.removeEventListener("webglcontextlost", this.onContextLost);
   }
 
   private markInput() {

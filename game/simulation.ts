@@ -137,9 +137,9 @@ export class GameSimulation {
       this.state.cinematicLabel = "Dreamforge Hub";
     } else if (realm === "verdant") {
       this.state.enemies = [];
-      this.state.objective = "Awaken the three life beacons";
-      this.state.prompt = "Follow the floating spores";
-      this.state.cinematicLabel = "Verdant Pulse";
+      this.state.objective = "Synchronize the three memory beacons";
+      this.state.prompt = "Follow the sunlit motes";
+      this.state.cinematicLabel = "Lucid Earth · Realism World";
     } else if (realm === "ashen") {
       this.state.enemies = initialEnemies();
       this.state.objective = "Defeat the three citadel wraiths";
@@ -223,8 +223,8 @@ export class GameSimulation {
       if (this.state.activatedTargets.length === 3) {
         this.completeRealm("verdant");
       } else {
-        this.state.objective = `Awaken the life beacons · ${this.state.activatedTargets.length}/3`;
-        this.state.prompt = "The forest answers";
+        this.state.objective = `Synchronize the memory beacons · ${this.state.activatedTargets.length}/3`;
+        this.state.prompt = "The remembered world stabilizes";
       }
     }
   }
@@ -416,4 +416,3 @@ export class GameSimulation {
     )[realm];
   }
 }
-

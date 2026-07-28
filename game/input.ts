@@ -75,6 +75,10 @@ export class InputController {
     this.held.delete(action);
   }
 
+  reset() {
+    this.clear();
+  }
+
   private onKeyDown = (event: KeyboardEvent) => {
     const action = KEY_MAP[event.code];
     if (!action) return;
@@ -98,4 +102,3 @@ export class InputController {
     this.pressed.clear();
   };
 }
-

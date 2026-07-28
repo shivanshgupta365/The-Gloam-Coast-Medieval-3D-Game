@@ -9,6 +9,16 @@ import {
   AdaptiveQualityController,
   createQualitySettings,
 } from "../game/quality";
+import {
+  buildEnemy,
+  buildPlayer,
+  buildWildlife,
+  getPlayerRig,
+  getWildlifeRig,
+  getWraithRig,
+} from "../game/character-models";
+import { realismTerrainHeight } from "../game/realism-world";
+import { InputController } from "../game/input";
 
 test("campaign starts in the hub with three incomplete realms", () => {
   const simulation = new GameSimulation();
@@ -83,4 +93,45 @@ test("adaptive profile reduces render scale under sustained pressure", () => {
   const ultra = createQualitySettings("ultra");
   const unchanged = controller.update(ultra, 30, 10);
   assert.equal(unchanged.renderScale, 1.5);
+});
+
+test("Lucid Earth terrain is deterministic and keeps objective approaches playable", () => {
+  const samples = [
+    [0, 26],
+    [-22, -14],
+    [20, -24],
+    [4, -45],
+    [34, -52],
+  ] as const;
+  const firstPass = samples.map(([x, z]) => realismTerrainHeight(x, z));
+  const secondPass = samples.map(([x, z]) => realismTerrainHeight(x, z));
+
+  assert.deepEqual(firstPass, secondPass);
+  assert.ok(firstPass.every((height) => Number.isFinite(height)));
+  assert.ok(firstPass.every((height) => height > -3 && height < 16));
+});
+
+test("procedural character rigs retain animation and combat anchors", () => {
+  const player = buildPlayer();
+  const wraith = buildEnemy(false);
+  const warden = buildEnemy(true);
+  const wildlife = buildWildlife();
+
+  assert.ok(getPlayerRig(player));
+  assert.ok(getWraithRig(wraith));
+  assert.ok(getWraithRig(warden)?.boss);
+  assert.ok(getWildlifeRig(wildlife));
+  assert.ok(wraith.getObjectByName("core"));
+  assert.ok(warden.getObjectByName("core"));
+  assert.ok(player.getObjectByName("riftblade"));
+});
+
+test("input reset clears queued actions before menus resume gameplay", () => {
+  const input = new InputController();
+  input.press("attack");
+  input.press("forward");
+  input.reset();
+
+  assert.equal(input.consume("attack"), false);
+  assert.equal(input.isHeld("forward"), false);
 });
