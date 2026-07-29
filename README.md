@@ -1,31 +1,40 @@
-# Dreamer: Fractured Realms
+# Dreamer: The Gloam Coast
 
-A desktop-first third-person browser game and real-time graphics showcase built
-with Three.js WebGPU/WebGL 2, TSL post-processing, Rapier physics, React, and
-Vinext.
+A desktop-first third-person browser adventure set in one streamed,
+dark-gothic medieval kingdom. It is built with Three.js WebGPU/WebGL 2, TSL
+post-processing, Rapier physics, React and Vinext.
 
-## The campaign
+## The connected kingdom
 
-- **Dreamforge Hub** — choose a portal and track campaign restoration.
-- **Lucid Earth** — explore the realism flagship: layered fractal terrain,
-  animated physical water, atmospheric cloud banks, shoreline mist, a
-  waterfall and bridge landmark, and thousands of instanced trees, grass
-  blades, stones, and ground details. Synchronize three memory beacons as an
-  articulated Riftblade explorer.
-- **Ashen Crown** — fight animated armored wraiths and the Crownless Warden.
-- **Neon Rift** — mount the Riftstrider hovercraft and link energy gates at
-  speed.
-- **Convergence** — complete the three realms to trigger the cinematic finale.
+- **Vesperhold** — fortified cathedral city and starting district.
+- **Dunmere** — plague-stricken river market.
+- **Blackthorn** — cliff fortress and final city.
+- **Greyhaven** — fishing and salt-trade port.
+- **Saint Orla's Reach** — royal naval quarantine port.
+- **Saint Varra's Ossuary**, **The Drowned Abbey** and **Blackthorn's Plague
+  Vault** — persistent streamed interiors.
 
-The game also includes an idle director tour, photo mode, adaptive quality
-profiles, live renderer diagnostics, effect controls, realm showcase jumps,
-local best-score storage, a mobile cinematic mode, and a visible runtime fault
-report.
+The seven-stage investigation links all eight sites across the King's Road,
+Salt Road, Fen Causeway and forest trails. The world contains 24 named
+residents, distance-culled ambient life, horses, deer, wolves, dogs, chickens,
+gulls and rats. The fixed wandering knight can travel on foot, freely ride
+Ember and helm coastal sailboats. Combat is on foot and uses directional,
+animation-timed weapon arcs, blocking, dodge invulnerability, stagger and
+three enemy roles culminating in the Hollow Prior.
 
-The post-processing graph uses cross-backend TSL bloom, ground-truth ambient
-occlusion, and an opt-in photo-mode depth-of-field pass. Ultra and High retain
-the dense realism world; Performance reduces terrain detail, vegetation,
-shadow resolution, AO, and material reflections.
+## Runtime systems
+
+- 2.4 × 1.8 km coordinate space divided into 96 m streamed cells.
+- Active cell plus neighboring rings with deterministic terrain recovery.
+- Rapier kinematic character controller with a heightfield, step handling,
+  slope limits, gravity, jump buffering and coyote time.
+- Third-person obstruction camera, photo mode and 90-second live world tour.
+- WebGPU-first renderer with automatic WebGL 2 fallback.
+- TSL bloom, GTAO and photo depth of field.
+- Adaptive render scale, stream radius, shadows, population and effects.
+- Versioned, validated device-local `SavedGameV2`.
+- Renderer lifecycle recovery and actionable runtime fault codes.
+- Original Meshopt-compressed Blender landmark pack.
 
 ## Run locally
 
@@ -36,40 +45,37 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:3000/`.
+Open the free port printed by Vinext (normally `http://localhost:3000/`).
 
 ## Controls
 
 | Input | Action |
 | --- | --- |
-| WASD / arrows | Move or steer |
-| Mouse | Look; strike in Ashen Crown |
-| Shift | Sprint or hovercraft boost |
-| E | Interact |
-| F | Enter or leave hovercraft |
-| J | Strike |
-| Q | Rift pulse |
+| WASD / arrows | Move, steer or helm |
+| Mouse | Look; left click strike; right click block |
+| Shift | Sprint, gallop or raise sail |
+| Space | Jump |
+| Control | Dodge |
+| E | Interact or speak |
+| F | Mount, dismount or leave helm |
+| J | Sword strike |
 | P | Photo mode |
-| R | Restart campaign |
+| R | Start a new campaign |
 | Escape | Pause |
 
 ## Validation
 
 ```bash
-npm test
 npm run lint
+npx tsc --noEmit
+npm test
+npm audit --omit=dev
 ```
 
-`npm test` creates the production build, runs campaign and adaptive-quality
-tests, and verifies the server-rendered game shell and metadata.
+The tests cover eight-direction character facing, world graph validity, quest
+idempotency, save validation, streaming decisions, traversal rules, character
+motor behavior, asset ownership and server-rendered metadata.
 
-## Content policy
-
-The current game uses runtime-generated geometry, materials, particles, UI, and
-world layouts with no third-party art assets. See
-[ASSET_LICENSES.md](./ASSET_LICENSES.md) for the shipping manifest.
-
-`next-state/open-dreamer` was reviewed only as a conceptual reference for
-generated-world presentation. Its current provisional license is
-all-rights-reserved, so no code, models, assets, styling, or model weights from
-that repository are included here.
+See [ASSET_LICENSES.md](./ASSET_LICENSES.md) for the exact shipping manifest.
+No source, weights, assets or styling from `next-state/open-dreamer` are
+included because that repository's current license grants no reuse permission.

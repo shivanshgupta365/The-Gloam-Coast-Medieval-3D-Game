@@ -17,34 +17,34 @@ export async function generateMetadata(): Promise<Metadata> {
   return {
     metadataBase: new URL(origin),
     title: {
-      default: "Dreamer: Fractured Realms",
+      default: "Dreamer: The Gloam Coast",
       template: "%s · Dreamer",
     },
     description:
-      "Restore three procedural worlds in a desktop-first WebGPU game and graphics showcase.",
+      "Explore a connected dark-gothic medieval kingdom in a desktop-first WebGPU adventure.",
     icons: {
       icon: "/favicon.png",
       shortcut: "/favicon.png",
     },
     openGraph: {
-      title: "Dreamer: Fractured Realms",
+      title: "Dreamer: The Gloam Coast",
       description:
-        "Three worlds. One fracture. A playable browser graphics showcase.",
+        "Three cities, two ports and three dungeons in one streamed medieval kingdom.",
       type: "website",
       images: [
         {
           url: socialImage,
           width: 1672,
           height: 941,
-          alt: "Dreamer: Fractured Realms key art spanning three portal-linked worlds",
+          alt: "Dreamer: The Gloam Coast dark-gothic medieval adventure",
         },
       ],
     },
     twitter: {
       card: "summary_large_image",
-      title: "Dreamer: Fractured Realms",
+      title: "Dreamer: The Gloam Coast",
       description:
-        "A playable WebGPU journey through nature, dark fantasy and neon velocity.",
+        "A playable WebGPU investigation across a haunted medieval coast.",
       images: [socialImage],
     },
   };

@@ -20,10 +20,15 @@ const allFeatures = (
 export const QUALITY_PROFILES: Record<QualityPreset, GraphicsSettings> = {
   auto: {
     preset: "auto",
-    renderScale: 1.25,
-    shadowSize: 1536,
-    particleBudget: 720,
-    features: allFeatures(),
+    renderScale: 1,
+    shadowSize: 1024,
+    particleBudget: 520,
+    features: allFeatures({
+      bloom: false,
+      ambientDepth: false,
+      reflections: false,
+      depthOfField: false,
+    }),
   },
   ultra: {
     preset: "ultra",
@@ -34,10 +39,13 @@ export const QUALITY_PROFILES: Record<QualityPreset, GraphicsSettings> = {
   },
   high: {
     preset: "high",
-    renderScale: 1.25,
+    renderScale: 1,
     shadowSize: 1536,
     particleBudget: 720,
-    features: allFeatures({ depthOfField: false }),
+    features: allFeatures({
+      ambientDepth: false,
+      depthOfField: false,
+    }),
   },
   performance: {
     preset: "performance",
@@ -114,9 +122,11 @@ export function emptyPerformance(): PerformanceSnapshot {
     backend: "initializing",
     fps: 0,
     frameTime: 0,
+    p95FrameTime: 0,
     drawCalls: 0,
     triangles: 0,
     renderScale: 1,
+    activeCells: 0,
+    rendererState: "initializing",
   };
 }
-

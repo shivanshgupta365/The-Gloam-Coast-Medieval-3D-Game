@@ -12,8 +12,10 @@ const KEY_MAP: Record<string, InputAction> = {
   ShiftLeft: "sprint",
   ShiftRight: "sprint",
   Space: "jump",
+  ControlLeft: "dodge",
+  ControlRight: "dodge",
   KeyJ: "attack",
-  KeyQ: "pulse",
+  KeyQ: "block",
   KeyE: "interact",
   KeyF: "vehicle",
   KeyR: "reset",
@@ -23,8 +25,9 @@ const KEY_MAP: Record<string, InputAction> = {
 
 const EDGE_ACTIONS = new Set<InputAction>([
   "jump",
+  "dodge",
   "attack",
-  "pulse",
+  "block",
   "interact",
   "vehicle",
   "pause",

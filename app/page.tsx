@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import { GameExperience } from "./GameExperience";
 
 export const metadata: Metadata = {
-  title: "Dreamer: Fractured Realms",
+  title: "Dreamer: The Gloam Coast",
   description:
-    "A playable WebGPU graphics showcase across three portal-linked worlds.",
+    "A connected medieval WebGPU adventure across three cities, two ports and three dungeons.",
 };
 
 export default function Home() {

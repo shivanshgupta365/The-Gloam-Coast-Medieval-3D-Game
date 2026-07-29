@@ -16,31 +16,40 @@ import {
 import { bloom } from "three/addons/tsl/display/BloomNode.js";
 import { ao } from "three/addons/tsl/display/GTAONode.js";
 import { dof } from "three/addons/tsl/display/DepthOfFieldNode.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { MeshoptDecoder } from "three/addons/libs/meshopt_decoder.module.js";
+import cathedralAssetUrl from "./assets/gloam/vesperhold-cathedral.glb?url";
+import keepAssetUrl from "./assets/gloam/blackthorn-keep.glb?url";
+import portAssetUrl from "./assets/gloam/port-landmarks.glb?url";
+import dungeonAssetUrl from "./assets/gloam/dungeon-arch.glb?url";
+import { CharacterMotor, yawFromHeading } from "./character-motor";
 import {
-  NEON_GATES,
-  PORTAL_POSITIONS,
-  VERDANT_TARGETS,
-  GameSimulation,
-} from "./simulation";
+  animateKnight,
+  buildAnimal,
+  buildEnemyModel,
+  buildHorse,
+  buildKnightCharacter,
+  buildNpc,
+  buildSailboat,
+} from "./gloam-models";
+import {
+  buildGloamWorld,
+  gloamTerrainHeight,
+  type GloamWorldRuntime,
+} from "./gloam-world";
 import { InputController } from "./input";
-import {
-  buildRealismWorld,
-  realismTerrainHeight,
-  type RealismWorldRuntime,
-} from "./realism-world";
-import {
-  animateEnemy,
-  animatePlayer,
-  animateWildlife,
-  buildEnemy as buildEnemyCharacter,
-  buildPlayer as buildPlayerCharacter,
-  buildWildlife as buildWildlifeCharacter,
-} from "./character-models";
 import {
   AdaptiveQualityController,
   createQualitySettings,
   emptyPerformance,
 } from "./quality";
+import {
+  LEGACY_PREFERENCES_KEY,
+  loadSavedGame,
+  migrateLegacyPreferences,
+  saveGame,
+} from "./save";
+import { createInitialState, GameSimulation } from "./simulation";
 import type {
   EngineCallbacks,
   GameSnapshot,
@@ -48,98 +57,58 @@ import type {
   GraphicsSettings,
   PerformanceSnapshot,
   QualityPreset,
-  RealmId,
+  RegionId,
+  RendererLifecycle,
+  SavedGameV2,
+  Vec3State,
 } from "./types";
+import { SETTLEMENTS } from "./world-data";
 
 type RapierModule = typeof import("@dimforge/rapier3d-compat");
 type RapierWorld = import("@dimforge/rapier3d-compat").World;
 type RapierRigidBody = import("@dimforge/rapier3d-compat").RigidBody;
+type RapierCollider = import("@dimforge/rapier3d-compat").Collider;
+type RapierCharacterController =
+  import("@dimforge/rapier3d-compat").KinematicCharacterController;
 
-interface AnimatedMesh {
-  object: THREE.Object3D;
-  kind: "float" | "spin" | "pulse" | "orbit" | "drone" | "wildlife";
-  baseY: number;
-  speed: number;
-  offset: number;
-}
-
-interface QualityStorage {
-  preset?: QualityPreset;
-}
-
-const REALM_LABELS: Record<RealmId, string> = {
-  hub: "DREAMFORGE",
-  verdant: "LUCID EARTH · REALISM",
-  ashen: "ASHEN CROWN",
-  neon: "NEON RIFT",
-  finale: "CONVERGENCE",
-};
-
-const tmpVector = new THREE.Vector3();
-const PLAYER_VISUAL_FLOOR_OFFSET = 0.95;
-
-function seededRandom(seed: number) {
-  let value = seed >>> 0;
-  return () => {
-    value = (value * 1664525 + 1013904223) >>> 0;
-    return value / 4294967296;
-  };
-}
+const PLAYER_VISUAL_OFFSET = 1.05;
+const tmpTarget = new THREE.Vector3();
+const tmpDirection = new THREE.Vector3();
+const tmpDesired = new THREE.Vector3();
 
 function disposeObject(root: THREE.Object3D) {
-  const textures = new Set<THREE.Texture>();
-  root.traverse((child) => {
-    const mesh = child as THREE.Mesh;
-    if (mesh.geometry) mesh.geometry.dispose();
-    const material = mesh.material as
-      | THREE.Material
-      | THREE.Material[]
-      | undefined;
-    const materials = Array.isArray(material) ? material : material ? [material] : [];
-    for (const entry of materials) {
-      for (const value of Object.values(entry)) {
-        if (value instanceof THREE.Texture) textures.add(value);
-      }
-      entry.dispose();
-    }
-  });
-  textures.forEach((texture) => texture.dispose());
-}
-
-function standardMaterial(
-  color: THREE.ColorRepresentation,
-  options: {
-    emissive?: THREE.ColorRepresentation;
-    emissiveIntensity?: number;
-    metalness?: number;
-    roughness?: number;
-    transparent?: boolean;
-    opacity?: number;
-    side?: THREE.Side;
-  } = {},
-) {
-  return new THREE.MeshStandardMaterial({
-    color,
-    emissive: options.emissive ?? 0x000000,
-    emissiveIntensity: options.emissiveIntensity ?? 0,
-    metalness: options.metalness ?? 0.1,
-    roughness: options.roughness ?? 0.65,
-    transparent: options.transparent ?? false,
-    opacity: options.opacity ?? 1,
-    ...(options.side === undefined ? {} : { side: options.side }),
+  root.traverse((object) => {
+    if (!(object instanceof THREE.Mesh || object instanceof THREE.Points)) return;
+    object.geometry?.dispose();
+    const materials = Array.isArray(object.material)
+      ? object.material
+      : [object.material];
+    for (const material of materials) material.dispose();
   });
 }
 
-export class FracturedRealmsEngine {
-  private canvas: HTMLCanvasElement;
-  private callbacks: EngineCallbacks;
+function actuallyVisible(object: THREE.Object3D) {
+  let current: THREE.Object3D | null = object;
+  while (current) {
+    if (!current.visible) return false;
+    current = current.parent;
+  }
+  return true;
+}
+
+export class GloamCoastEngine {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly callbacks: EngineCallbacks;
   private renderer!: THREE.WebGPURenderer;
-  private scene = new THREE.Scene();
-  private camera = new THREE.PerspectiveCamera(58, 1, 0.08, 500);
-  private timer = new THREE.Timer();
+  private lifecycle: RendererLifecycle = "initializing";
+  private readonly scene = new THREE.Scene();
+  private readonly camera = new THREE.PerspectiveCamera(58, 1, 0.08, 2600);
+  private readonly timer = new THREE.Timer();
   private pipeline: THREE.RenderPipeline | null = null;
+  private bloomOnlyPipeline: THREE.RenderPipeline | null = null;
   private photoPipeline: THREE.RenderPipeline | null = null;
   private bloomNode: ReturnType<typeof bloom> | null = null;
+  private bloomOnlyNode: ReturnType<typeof bloom> | null = null;
   private photoBloomNode: ReturnType<typeof bloom> | null = null;
   private ambientDepthStrength: { value: number } | null = null;
   private ambientOcclusion: {
@@ -149,71 +118,115 @@ export class FracturedRealmsEngine {
     thickness: { value: number };
     samples: { value: number };
   } | null = null;
-  private simulation = new GameSimulation();
-  private input = new InputController();
+
+  private readonly simulation = new GameSimulation();
+  private readonly input = new InputController();
+  private readonly adaptive = new AdaptiveQualityController();
   private quality: GraphicsSettings;
   private performance: PerformanceSnapshot = emptyPerformance();
-  private adaptive = new AdaptiveQualityController();
-  private worldRoot = new THREE.Group();
-  private player = new THREE.Group();
-  private playerCharacter!: THREE.Group;
-  private vehicle = new THREE.Group();
-  private realismWorld: RealismWorldRuntime | null = null;
-  private enemyMeshes = new Map<string, THREE.Group>();
-  private animated: AnimatedMesh[] = [];
-  private currentRealm: RealmId | null = null;
+  private readonly world: GloamWorldRuntime;
+  private readonly playerRoot = new THREE.Group();
+  private readonly knight = buildKnightCharacter();
+  private readonly actorRoot = new THREE.Group();
+  private readonly animalRoot = new THREE.Group();
+  private readonly enemyRoot = new THREE.Group();
+  private readonly vehicleRoot = new THREE.Group();
+  private readonly actorMeshes = new Map<string, THREE.Group>();
+  private readonly animalMeshes = new Map<string, THREE.Group>();
+  private readonly enemyMeshes = new Map<string, THREE.Group>();
+  private readonly vehicleMeshes = new Map<string, THREE.Group>();
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly characterMotor: CharacterMotor;
+
+  private rapier: RapierModule | null = null;
+  private physicsWorld: RapierWorld | null = null;
+  private physicsBody: RapierRigidBody | null = null;
+  private physicsCollider: RapierCollider | null = null;
+  private physicsController: RapierCharacterController | null = null;
+  private physicsRegion: RegionId | null = null;
+
   private fixedAccumulator = 0;
   private readonly fixedStep = 1 / 60;
   private yaw = 0;
-  private pitch = -0.24;
-  private cameraDistance = 8.5;
+  private pitch = -0.22;
+  private cameraDistance = 9.4;
   private pointerDown = false;
+  private rightPointerDown = false;
   private lastPointerX = 0;
   private lastPointerY = 0;
+  private inputBlocked = false;
+  private destroyed = false;
+  private recovering = false;
+  private attackAnimation = 0;
+  private locomotion = 0;
   private frameSamples: number[] = [];
   private sampleElapsed = 0;
   private snapshotElapsed = 0;
-  private finaleElapsed = 0;
+  private saveElapsed = 0;
   private cinematicTour = false;
   private tourElapsed = 0;
   private idleElapsed = 0;
   private lastInputAt = performance.now();
-  private rapier: RapierModule | null = null;
-  private physicsWorld: RapierWorld | null = null;
-  private physicsBody: RapierRigidBody | null = null;
-  private attackAnimation = 0;
-  private inputBlocked = false;
-  private destroyed = false;
 
   private constructor(canvas: HTMLCanvasElement, callbacks: EngineCallbacks) {
     this.canvas = canvas;
     this.callbacks = callbacks;
-    const saved = this.loadPreferences();
-    this.quality = createQualitySettings(saved.preset ?? "auto");
-    this.scene.add(this.worldRoot, this.player, this.vehicle);
-    this.playerCharacter = this.buildPlayer();
-    this.player.add(this.playerCharacter);
-    this.vehicle.add(this.buildVehicle());
-    this.vehicle.visible = false;
+    const preferences =
+      typeof localStorage === "undefined"
+        ? { preset: "auto" as QualityPreset }
+        : migrateLegacyPreferences(localStorage.getItem(LEGACY_PREFERENCES_KEY));
+    this.quality = createQualitySettings(preferences.preset);
+    this.world = buildGloamWorld();
+    this.scene.add(
+      this.world.group,
+      this.playerRoot,
+      this.actorRoot,
+      this.animalRoot,
+      this.enemyRoot,
+      this.vehicleRoot,
+    );
+    this.playerRoot.add(this.knight);
+    this.buildPopulationVisuals();
+    this.characterMotor = new CharacterMotor(
+      this.simulation.state.player,
+      (position, desired) => this.resolveCharacterMovement(position, desired),
+    );
   }
 
   static async create(canvas: HTMLCanvasElement, callbacks: EngineCallbacks) {
-    const engine = new FracturedRealmsEngine(canvas, callbacks);
-    await engine.initialize();
-    return engine;
+    const engine = new GloamCoastEngine(canvas, callbacks);
+    try {
+      await engine.initialize();
+      return engine;
+    } catch (error) {
+      engine.destroy();
+      throw error;
+    }
   }
 
   private async initialize() {
     try {
       this.timer.connect(document);
       const [backend] = await Promise.all([
-        this.initializeRenderer(),
-        this.initializePhysics(),
+        this.initializeRenderer(false),
+        this.initializePhysics(this.simulation.state.region),
       ]);
       this.performance.backend = backend;
+      this.performance.rendererState = "ready";
+      this.lifecycle = "ready";
+      this.world.update(
+        0,
+        0,
+        this.simulation.state.player,
+        this.simulation.state.region,
+        this.quality,
+        this.simulation.state.dayTime,
+        false,
+      );
+      await this.loadAuthoredLandmarks();
       this.input.attach(window);
       this.attachEvents();
-      this.buildRealm("hub");
+      this.applyEnvironment();
       this.resize();
       this.renderer.setAnimationLoop(this.animate);
       this.callbacks.onReady(backend);
@@ -222,23 +235,27 @@ export class FracturedRealmsEngine {
       const message =
         error instanceof Error ? error.message : "Unknown initialization error";
       this.callbacks.onError(
-        `The Dreamforge could not initialize: ${message}. Try Performance mode or reload the page.`,
+        `GLOAM-BOOT-01: The coast could not initialize: ${message}. Try Performance mode or reload.`,
       );
       throw error;
     }
   }
 
-  private async initializeRenderer(): Promise<PerformanceSnapshot["backend"]> {
+  private async initializeRenderer(
+    forceWebGL: boolean,
+  ): Promise<PerformanceSnapshot["backend"]> {
     let renderer = new THREE.WebGPURenderer({
       canvas: this.canvas,
       antialias: true,
       alpha: false,
       powerPreference: "high-performance",
+      ...(forceWebGL ? { forceWebGL: true } : {}),
     });
     try {
       await renderer.init();
-    } catch {
+    } catch (firstError) {
       renderer.dispose();
+      if (forceWebGL) throw firstError;
       renderer = new THREE.WebGPURenderer({
         canvas: this.canvas,
         antialias: true,
@@ -247,70 +264,79 @@ export class FracturedRealmsEngine {
       await renderer.init();
     }
     this.renderer = renderer;
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.setClearColor(0x02030a, 1);
-
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.12;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.setClearColor(0x17242c, 1);
     const backendName =
-      (this.renderer as unknown as { backend?: { constructor?: { name?: string } } })
+      (renderer as unknown as { backend?: { constructor?: { name?: string } } })
         .backend?.constructor?.name ?? "";
     const backend: PerformanceSnapshot["backend"] =
       backendName.toLowerCase().includes("webgpu") ? "WebGPU" : "WebGL 2";
+
     const device = (
-      this.renderer as unknown as {
+      renderer as unknown as {
         backend?: { device?: { lost?: Promise<{ message?: string }> } };
       }
     ).backend?.device;
     void device?.lost?.then((info) => {
       if (this.destroyed) return;
-      this.renderer.setAnimationLoop(null);
-      this.callbacks.onError(
-        `The ${backend} graphics device was lost${info.message ? `: ${info.message}` : ""}. Reload safely to rebuild the realm.`,
+      void this.recoverRenderer(
+        `WebGPU device lost${info.message ? `: ${info.message}` : ""}`,
       );
     });
+    this.buildPostProcessing();
+    this.applyQuality();
+    return backend;
+  }
 
+  private buildPostProcessing() {
+    this.pipeline = null;
+    this.bloomOnlyPipeline = null;
+    this.photoPipeline = null;
+    this.bloomNode = null;
+    this.bloomOnlyNode = null;
+    this.photoBloomNode = null;
+    this.ambientDepthStrength = null;
+    this.ambientOcclusion = null;
     try {
       const scenePass = pass(this.scene, this.camera);
-      scenePass.setMRT(
-        mrt({
-          output,
-          normal: normalView,
-        }),
-      );
+      scenePass.setMRT(mrt({ output, normal: normalView }));
       const sceneColor = scenePass.getTextureNode("output");
       const sceneNormal = scenePass.getTextureNode("normal");
       const sceneDepth = scenePass.getTextureNode("depth");
       const ambientOcclusion = ao(sceneDepth, sceneNormal, this.camera);
       ambientOcclusion.resolutionScale = 0.5;
-      ambientOcclusion.radius.value = 0.34;
-      ambientOcclusion.distanceFallOff.value = 0.82;
-      ambientOcclusion.thickness.value = 1.25;
-      ambientOcclusion.samples.value = 12;
-      const ambientDepthStrength = uniform(1);
+      ambientOcclusion.radius.value = 0.4;
+      ambientOcclusion.distanceFallOff.value = 0.78;
+      ambientOcclusion.thickness.value = 1.1;
+      ambientOcclusion.samples.value = 10;
+      const strength = uniform(1);
       const ambientFactor = float(1)
-        .sub(ambientDepthStrength)
-        .add(ambientOcclusion.getTextureNode().r.mul(ambientDepthStrength));
-      const shadedColor = sceneColor.mul(vec4(vec3(ambientFactor), 1));
-      this.bloomNode = bloom(shadedColor, 0.48, 0.22, 0.84);
+        .sub(strength)
+        .add(ambientOcclusion.getTextureNode().r.mul(strength));
+      const shaded = sceneColor.mul(vec4(vec3(ambientFactor), 1));
+      this.bloomOnlyNode = bloom(sceneColor, 0.24, 0.18, 0.9);
+      this.bloomOnlyPipeline = new THREE.RenderPipeline(this.renderer);
+      this.bloomOnlyPipeline.outputNode = sceneColor.add(this.bloomOnlyNode);
+      this.bloomNode = bloom(shaded, 0.28, 0.2, 0.9);
       this.pipeline = new THREE.RenderPipeline(this.renderer);
-      this.pipeline.outputNode = shadedColor.add(this.bloomNode);
+      this.pipeline.outputNode = shaded.add(this.bloomNode);
+
       const viewZ = perspectiveDepthToViewZ(
         sceneDepth,
         float(this.camera.near),
         float(this.camera.far),
       );
       const photoDepth = nodeObject(
-        dof(shadedColor, viewZ, 8.5, 4.2, 1.25),
-      ) as unknown as typeof shadedColor;
-      this.photoBloomNode = bloom(photoDepth, 0.34, 0.18, 0.82);
+        dof(shaded, viewZ, 10, 4.5, 1.1),
+      ) as unknown as typeof shaded;
+      this.photoBloomNode = bloom(photoDepth, 0.22, 0.18, 0.9);
       this.photoPipeline = new THREE.RenderPipeline(this.renderer);
       this.photoPipeline.outputNode = photoDepth.add(this.photoBloomNode);
-      this.ambientDepthStrength = ambientDepthStrength as unknown as {
-        value: number;
-      };
+      this.ambientDepthStrength = strength as unknown as { value: number };
       this.ambientOcclusion = ambientOcclusion as unknown as {
         resolutionScale: number;
         radius: { value: number };
@@ -319,61 +345,239 @@ export class FracturedRealmsEngine {
         samples: { value: number };
       };
     } catch {
-      this.pipeline = null;
-      this.photoPipeline = null;
-      this.bloomNode = null;
-      this.photoBloomNode = null;
-      this.ambientDepthStrength = null;
-      this.ambientOcclusion = null;
+      // Basic rendering remains available if an experimental TSL node is not
+      // supported by the selected backend.
     }
-
-    this.applyQuality();
-    return backend;
   }
 
-  private async initializePhysics() {
+  private async recoverRenderer(reason: string) {
+    if (this.recovering || this.destroyed) return;
+    this.recovering = true;
+    this.lifecycle = "recovering";
+    this.performance.rendererState = "recovering";
+    this.renderer?.setAnimationLoop(null);
     try {
-      const rapier = await import("@dimforge/rapier3d-compat");
-      await rapier.init();
+      this.renderer?.dispose();
+      const backend = await this.initializeRenderer(true);
+      this.performance.backend = backend;
+      this.lifecycle = "ready";
+      this.performance.rendererState = "ready";
+      this.resize();
+      this.renderer.setAnimationLoop(this.animate);
+      this.callbacks.onErrorClear();
+      this.callbacks.onNotice(
+        `GLOAM-RECOVERED: ${reason}. Rendering was recreated with ${backend}; campaign state was preserved.`,
+      );
+    } catch (error) {
+      this.lifecycle = "lost";
+      this.performance.rendererState = "lost";
+      this.callbacks.onError(
+        `GLOAM-GPU-02: Recovery failed after ${reason}: ${
+          error instanceof Error ? error.message : "unknown renderer error"
+        }. Reload safely to continue from the local save.`,
+      );
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  private async initializePhysics(region: RegionId) {
+    try {
+      const rapier = this.rapier ?? (await import("@dimforge/rapier3d-compat"));
+      if (!this.rapier) await rapier.init();
       this.rapier = rapier;
-      this.resetPhysics();
+      this.resetPhysics(region);
     } catch (error) {
       console.warn("Rapier physics fallback active", error);
+      this.physicsWorld = null;
+      this.physicsBody = null;
+      this.physicsCollider = null;
+      this.physicsController = null;
     }
   }
 
-  private resetPhysics() {
+  private resetPhysics(region: RegionId) {
     if (!this.rapier) return;
     this.physicsWorld?.free();
-    this.physicsWorld = new this.rapier.World({ x: 0, y: -9.81, z: 0 });
-    const ground = this.physicsWorld.createRigidBody(
-      this.rapier.RigidBodyDesc.fixed().setTranslation(0, -0.5, 0),
-    );
-    this.physicsWorld.createCollider(
-      this.rapier.ColliderDesc.cuboid(80, 0.5, 130)
-        .setFriction(0.9)
-        .setRestitution(0),
-      ground,
-    );
-    this.physicsBody = this.physicsWorld.createRigidBody(
+    const world = new this.rapier.World({ x: 0, y: -18.5, z: 0 });
+    this.physicsWorld = world;
+    this.physicsRegion = region;
+    if (region === "gloam-coast") {
+      const rows = 38;
+      const columns = 50;
+      const vertexRows = rows + 1;
+      const vertexColumns = columns + 1;
+      const heights = new Float32Array(vertexRows * vertexColumns);
+      for (let column = 0; column < vertexColumns; column += 1) {
+        for (let row = 0; row < vertexRows; row += 1) {
+          const x = -1200 + (column / columns) * 2400;
+          const z = -900 + (row / rows) * 1800;
+          heights[column * vertexRows + row] = gloamTerrainHeight(x, z);
+        }
+      }
+      const terrainBody = world.createRigidBody(
+        this.rapier.RigidBodyDesc.fixed().setTranslation(0, 0, 0),
+      );
+      world.createCollider(
+        this.rapier.ColliderDesc.heightfield(rows, columns, heights, {
+          x: 2400,
+          y: 1,
+          z: 1800,
+        })
+          .setFriction(0.92)
+          .setRestitution(0),
+        terrainBody,
+      );
+    } else {
+      const floor = world.createRigidBody(
+        this.rapier.RigidBodyDesc.fixed().setTranslation(0, -0.25, -52),
+      );
+      world.createCollider(
+        this.rapier.ColliderDesc.cuboid(26, 0.25, 65).setFriction(0.94),
+        floor,
+      );
+      for (const x of [-26, 26]) {
+        const body = world.createRigidBody(
+          this.rapier.RigidBodyDesc.fixed().setTranslation(x, 6, -52),
+        );
+        world.createCollider(this.rapier.ColliderDesc.cuboid(1.5, 6, 65), body);
+      }
+      const back = world.createRigidBody(
+        this.rapier.RigidBodyDesc.fixed().setTranslation(0, 6, -117),
+      );
+      world.createCollider(this.rapier.ColliderDesc.cuboid(27.5, 6, 1.5), back);
+    }
+
+    const position = this.simulation.state.player;
+    this.physicsBody = world.createRigidBody(
       this.rapier.RigidBodyDesc.kinematicPositionBased().setTranslation(
-        this.simulation.state.player.x,
-        this.simulation.state.player.y,
-        this.simulation.state.player.z,
+        position.x,
+        position.y,
+        position.z,
       ),
     );
-    this.physicsWorld.createCollider(
-      this.rapier.ColliderDesc.capsule(0.65, 0.38),
+    this.physicsCollider = world.createCollider(
+      this.rapier.ColliderDesc.capsule(0.62, 0.36)
+        .setFriction(0.15)
+        .setActiveEvents(this.rapier.ActiveEvents.COLLISION_EVENTS),
       this.physicsBody,
     );
+    const controller = world.createCharacterController(0.045);
+    controller.enableAutostep(0.45, 0.24, false);
+    controller.enableSnapToGround(0.28);
+    controller.setMaxSlopeClimbAngle((48 * Math.PI) / 180);
+    controller.setMinSlopeSlideAngle((54 * Math.PI) / 180);
+    controller.setSlideEnabled(true);
+    this.physicsController = controller;
+  }
+
+  private resolveCharacterMovement(position: Vec3State, desired: Vec3State) {
+    const region = this.simulation.state.region;
+    const manual = this.world.resolveMovement(region, position, desired);
+    if (
+      !this.physicsWorld ||
+      !this.physicsBody ||
+      !this.physicsCollider ||
+      !this.physicsController ||
+      this.physicsRegion !== region
+    ) {
+      return manual;
+    }
+    try {
+      this.physicsBody.setTranslation(position, true);
+      this.physicsController.computeColliderMovement(
+        this.physicsCollider,
+        manual.movement,
+      );
+      const movement = this.physicsController.computedMovement();
+      const grounded =
+        this.physicsController.computedGrounded() || manual.grounded;
+      return {
+        movement: { x: movement.x, y: movement.y, z: movement.z },
+        grounded,
+        hitWall:
+          manual.hitWall ||
+          this.physicsController.numComputedCollisions() > (grounded ? 1 : 0),
+      };
+    } catch {
+      return manual;
+    }
+  }
+
+  private buildPopulationVisuals() {
+    for (const actor of this.simulation.state.actors) {
+      const visual = buildNpc(actor.role, actor.name);
+      this.actorMeshes.set(actor.id, visual);
+      this.actorRoot.add(visual);
+    }
+    for (const animal of this.simulation.state.animals) {
+      const visual = buildAnimal(animal.species);
+      this.animalMeshes.set(animal.id, visual);
+      this.animalRoot.add(visual);
+    }
+    for (const vehicle of this.simulation.state.vehicles) {
+      const visual = vehicle.mode === "horse" ? buildHorse() : buildSailboat();
+      this.vehicleMeshes.set(vehicle.id, visual);
+      this.vehicleRoot.add(visual);
+      if (vehicle.mode === "horse") {
+        const rider = buildKnightCharacter();
+        rider.name = "mounted-knight";
+        rider.scale.setScalar(0.92);
+        rider.position.set(0, 1.45, 0.12);
+        rider.rotation.x = -0.08;
+        visual.add(rider);
+      }
+    }
+  }
+
+  private async loadAuthoredLandmarks() {
+    const loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
+    const assets = [
+      ["cathedral", cathedralAssetUrl],
+      ["keep", keepAssetUrl],
+      ["port", portAssetUrl],
+      ["dungeon", dungeonAssetUrl],
+    ] as const;
+    const results = await Promise.allSettled(
+      assets.map(async ([kind, path]) => {
+        const gltf = await loader.loadAsync(path);
+        this.world.installAuthoredLandmark(kind, gltf.scene);
+      }),
+    );
+    const failed = results.filter((result) => result.status === "rejected");
+    if (failed.length > 0) {
+      this.callbacks.onNotice(
+        `GLOAM-ASSET-03: ${failed.length} authored landmark pack${
+          failed.length === 1 ? "" : "s"
+        } could not be loaded. Procedural recovery geometry remains active.`,
+      );
+    }
   }
 
   beginCampaign() {
     this.input.reset();
-    this.simulation.begin();
+    const save =
+      typeof localStorage === "undefined" ? null : loadSavedGame(localStorage);
+    if (save) this.simulation.restore(save);
+    else this.simulation.begin();
+    this.characterMotor.teleport(this.simulation.state.player);
+    if (this.physicsRegion !== this.simulation.state.region) {
+      this.resetPhysics(this.simulation.state.region);
+    }
     this.cinematicTour = false;
     this.idleElapsed = 0;
     this.canvas.focus();
+    this.emitSnapshot(true);
+  }
+
+  startNewCampaign() {
+    this.simulation.resetCampaign();
+    this.characterMotor.teleport(this.simulation.state.player);
+    this.resetPhysics("gloam-coast");
+    this.cinematicTour = false;
+    this.canvas.focus();
+    this.persistSave();
     this.emitSnapshot(true);
   }
 
@@ -382,9 +586,8 @@ export class FracturedRealmsEngine {
     const phase = this.simulation.state.phase;
     if (phase === "playing") {
       this.simulation.setPhase("paused");
-      if (document.pointerLockElement === this.canvas) {
-        document.exitPointerLock();
-      }
+      if (document.pointerLockElement === this.canvas) document.exitPointerLock();
+      this.persistSave();
     } else if (phase === "paused") {
       this.simulation.setPhase("playing");
     }
@@ -396,9 +599,7 @@ export class FracturedRealmsEngine {
     const phase = this.simulation.state.phase;
     if (phase === "playing") {
       this.simulation.setPhase("photo");
-      if (document.pointerLockElement === this.canvas) {
-        document.exitPointerLock();
-      }
+      if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     } else if (phase === "photo") {
       this.simulation.setPhase("playing");
     }
@@ -409,30 +610,28 @@ export class FracturedRealmsEngine {
     this.cinematicTour = true;
     this.tourElapsed = 0;
     this.simulation.setPhase("cinematic");
-    this.simulation.state.cinematicLabel = "Director tour";
+    this.simulation.state.cinematicLabel = "A kingdom between bell and tide";
     this.emitSnapshot(true);
   }
 
   stopCinematicTour() {
     if (!this.cinematicTour) return;
     this.cinematicTour = false;
+    this.simulation.state = createInitialState();
     this.simulation.setPhase("menu");
-    this.buildRealm("hub");
+    this.characterMotor.teleport(this.simulation.state.player);
+    this.markInput();
     this.emitSnapshot(true);
   }
 
   restart() {
-    this.input.reset();
-    this.simulation.resetCampaign();
-    this.buildRealm("hub");
-    this.emitSnapshot(true);
+    this.startNewCampaign();
   }
 
   setQuality(preset: QualityPreset) {
     this.quality = createQualitySettings(preset);
     this.savePreferences();
     this.applyQuality();
-    this.rebuildParticlesIfNeeded();
     this.emitSnapshot(true);
   }
 
@@ -442,15 +641,23 @@ export class FracturedRealmsEngine {
       features: { ...this.quality.features, [feature]: enabled },
     };
     this.applyQuality();
-    if (feature === "particles") this.rebuildParticlesIfNeeded();
     this.emitSnapshot(true);
   }
 
-  jumpToRealm(realm: RealmId) {
-    this.input.reset();
+  travelToLocation(id: string) {
+    const site = SETTLEMENTS.find((entry) => entry.id === id);
+    if (!site) return;
     this.simulation.setPhase("playing");
-    this.simulation.enterRealm(realm, true);
-    this.buildRealm(realm);
+    this.simulation.state.region = "gloam-coast";
+    this.simulation.state.player = {
+      x: site.position.x,
+      y: this.world.heightAt("gloam-coast", site.position.x, site.position.z),
+      z: site.position.z + Math.min(80, site.radius * 0.55),
+    };
+    this.simulation.state.playerYaw = 0;
+    this.simulation.state.travelMode = "foot";
+    this.characterMotor.teleport(this.simulation.state.player);
+    this.resetPhysics("gloam-coast");
     this.emitSnapshot(true);
   }
 
@@ -461,7 +668,7 @@ export class FracturedRealmsEngine {
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `dreamer-${this.simulation.state.realm}-${Date.now()}.png`;
+      link.download = `dreamer-gloam-coast-${Date.now()}.png`;
       link.click();
       URL.revokeObjectURL(url);
     }, "image/png");
@@ -471,70 +678,83 @@ export class FracturedRealmsEngine {
     this.inputBlocked = blocked;
     this.input.reset();
     this.pointerDown = false;
+    this.rightPointerDown = false;
+    this.simulation.setBlocking(false);
     if (blocked && document.pointerLockElement === this.canvas) {
       document.exitPointerLock();
     }
   }
 
   destroy() {
+    if (this.destroyed) return;
+    const shouldPersist = this.lifecycle !== "initializing";
     this.destroyed = true;
-    this.renderer.setAnimationLoop(null);
+    this.lifecycle = "destroyed";
+    this.performance.rendererState = "destroyed";
+    if (shouldPersist) this.persistSave();
+    this.renderer?.setAnimationLoop(null);
     this.timer.dispose();
     this.detachEvents();
     this.input.detach();
-    disposeObject(this.worldRoot);
-    disposeObject(this.player);
-    disposeObject(this.vehicle);
+    this.world.dispose();
+    disposeObject(this.playerRoot);
+    disposeObject(this.actorRoot);
+    disposeObject(this.animalRoot);
+    disposeObject(this.enemyRoot);
+    disposeObject(this.vehicleRoot);
     this.physicsWorld?.free();
-    this.renderer.dispose();
+    this.renderer?.dispose();
   }
 
   private animate = () => {
-    if (this.destroyed) return;
+    if (this.destroyed || this.lifecycle !== "ready") return;
     this.timer.update();
-    const rawDelta = Math.min(this.timer.getDelta(), 0.05);
-    this.frameSamples.push(rawDelta * 1000);
-    if (this.frameSamples.length > 120) this.frameSamples.shift();
-    this.sampleElapsed += rawDelta;
-    this.snapshotElapsed += rawDelta;
+    const delta = Math.min(this.timer.getDelta(), 0.05);
+    const frameMs = delta * 1000;
+    this.frameSamples.push(frameMs);
+    if (this.frameSamples.length > 240) this.frameSamples.shift();
+    this.sampleElapsed += delta;
+    this.snapshotElapsed += delta;
+    this.saveElapsed += delta;
     this.idleElapsed = (performance.now() - this.lastInputAt) / 1000;
 
     if (
-      this.idleElapsed > 60 &&
+      this.idleElapsed > 90 &&
       this.simulation.state.phase === "menu" &&
       !this.cinematicTour
     ) {
       this.startCinematicTour();
     }
+    if (this.cinematicTour) this.updateTour(delta);
 
-    if (this.cinematicTour) this.updateTour(rawDelta);
-
-    this.fixedAccumulator += rawDelta;
+    this.fixedAccumulator += delta;
     while (this.fixedAccumulator >= this.fixedStep) {
       this.fixedUpdate(this.fixedStep);
       this.fixedAccumulator -= this.fixedStep;
     }
-
-    this.updateVisuals(rawDelta);
-    this.updateCamera(rawDelta);
-
+    this.updateVisuals(delta);
+    this.updateCamera(delta);
     this.renderer.info.reset();
     this.renderFrame();
 
     if (this.sampleElapsed >= 0.5) {
-      const avg =
-        this.frameSamples.reduce((sum, sample) => sum + sample, 0) /
+      const average =
+        this.frameSamples.reduce((sum, entry) => sum + entry, 0) /
         Math.max(1, this.frameSamples.length);
-      this.performance.frameTime = Math.round(avg * 10) / 10;
-      this.performance.fps = Math.round(1000 / Math.max(1, avg));
+      const sorted = [...this.frameSamples].sort((a, b) => a - b);
+      const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] ?? 0;
+      this.performance.frameTime = Math.round(average * 10) / 10;
+      this.performance.p95FrameTime = Math.round(p95 * 10) / 10;
+      this.performance.fps = Math.round(1000 / Math.max(1, average));
       this.performance.drawCalls = this.renderer.info.render.drawCalls;
       this.performance.triangles = this.renderer.info.render.triangles;
       this.performance.renderScale = this.quality.renderScale;
+      this.performance.activeCells = this.simulation.state.activeCells.length;
+      this.performance.rendererState = this.lifecycle;
       this.sampleElapsed = 0;
-
       const nextQuality = this.adaptive.update(
         this.quality,
-        avg,
+        average,
         this.simulation.state.elapsed,
       );
       if (nextQuality.renderScale !== this.quality.renderScale) {
@@ -542,36 +762,18 @@ export class FracturedRealmsEngine {
         this.applyQuality();
       }
     }
-
     if (this.snapshotElapsed >= 0.12) {
       this.emitSnapshot();
       this.snapshotElapsed = 0;
     }
-  };
-
-  private renderFrame() {
-    if (
-      this.photoPipeline &&
-      this.simulation.state.phase === "photo" &&
-      this.quality.features.depthOfField
-    ) {
-      this.photoPipeline.render();
-    } else if (
-      this.pipeline &&
-      (this.quality.features.bloom || this.quality.features.ambientDepth)
-    ) {
-      this.pipeline.render();
-    } else {
-      this.renderer.render(this.scene, this.camera);
+    if (this.saveElapsed >= 20 && this.simulation.state.phase === "playing") {
+      this.persistSave();
+      this.saveElapsed = 0;
     }
-  }
+  };
 
   private fixedUpdate(delta: number) {
     const state = this.simulation.state;
-    if (this.inputBlocked) {
-      if (state.phase === "playing") this.simulation.update(delta);
-      return;
-    }
     if (this.input.consume("pause")) {
       this.togglePause();
       return;
@@ -584,1027 +786,400 @@ export class FracturedRealmsEngine {
       this.restart();
       return;
     }
-
-    if (
-      state.realm === "finale" &&
-      state.phase === "cinematic" &&
-      !this.cinematicTour
-    ) {
-      this.finaleElapsed += delta;
-      if (this.finaleElapsed > 13) {
-        state.phase = "results";
-        state.objective = "The Dreamforge remembers";
-        state.prompt = "Your run is complete";
-        const savedBest = Number(localStorage.getItem("dreamer-best-score") ?? 0);
-        if (state.score > savedBest) {
-          localStorage.setItem("dreamer-best-score", String(state.score));
-        }
-      }
-      return;
-    }
-
-    if (state.phase !== "playing") {
+    if (this.inputBlocked || state.phase !== "playing") {
       this.input.reset();
       return;
     }
+    if (this.physicsRegion !== state.region) {
+      this.characterMotor.teleport(state.player);
+      this.resetPhysics(state.region);
+      this.applyEnvironment();
+    }
 
-    if (this.currentRealm !== state.realm) this.buildRealm(state.realm);
-
-    if (this.input.consume("interact")) this.simulation.interact();
+    if (this.input.consume("interact")) {
+      const before = state.region;
+      this.simulation.interact();
+      if (state.region !== before) {
+        this.characterMotor.teleport(state.player);
+        this.resetPhysics(state.region);
+        this.applyEnvironment();
+        this.persistSave();
+      }
+    }
     if (this.input.consume("vehicle")) this.simulation.toggleVehicle();
-    if (this.input.consume("attack")) {
-      this.simulation.attack(false);
+    if (this.input.consume("attack") && this.simulation.requestAttack(false)) {
       this.attackAnimation = 1;
     }
-    if (this.input.consume("pulse")) this.simulation.attack(true);
+    if (this.input.consume("block")) {
+      this.simulation.setBlocking(!this.rightPointerDown);
+    }
+    const dodge = this.input.consume("dodge");
 
     const horizontal =
       Number(this.input.isHeld("right")) - Number(this.input.isHeld("left"));
     const vertical =
       Number(this.input.isHeld("forward")) -
       Number(this.input.isHeld("backward"));
-
-    if (state.inVehicle) {
-      this.simulation.drive(
-        horizontal,
-        this.input.isHeld("sprint") || this.input.isHeld("boost"),
-        delta,
-      );
-    } else if (horizontal !== 0 || vertical !== 0) {
-      const length = Math.hypot(horizontal, vertical);
+    const length = Math.hypot(horizontal, vertical);
+    let headingX = 0;
+    let headingZ = 0;
+    if (length > 0) {
       const moveX = horizontal / length;
       const moveZ = vertical / length;
       const forwardX = -Math.sin(this.yaw);
       const forwardZ = -Math.cos(this.yaw);
       const rightX = Math.cos(this.yaw);
       const rightZ = -Math.sin(this.yaw);
-      const dx = rightX * moveX + forwardX * moveZ;
-      const dz = rightZ * moveX + forwardZ * moveZ;
-      this.simulation.move(
-        dx,
-        dz,
-        delta,
-        this.input.isHeld("sprint"),
-      );
-      this.simulation.rotatePlayer(Math.atan2(dx, dz));
+      headingX = rightX * moveX + forwardX * moveZ;
+      headingZ = rightZ * moveX + forwardZ * moveZ;
     }
 
-    state.player.y = this.floorHeight(
-      state.realm,
-      state.player.x,
-      state.player.z,
-    );
+    if (state.travelMode === "foot") {
+      const dodging = dodge && this.simulation.notifyDodge();
+      const result = this.characterMotor.step(
+        {
+          headingX,
+          headingZ,
+          sprint: this.input.isHeld("sprint"),
+          jump: this.input.consume("jump"),
+          dodge: dodging,
+        },
+        delta,
+      );
+      this.simulation.applyCharacterStep(result);
+      if (length > 0) {
+        this.simulation.rotatePlayer(
+          yawFromHeading(headingX, headingZ, state.playerYaw),
+        );
+      }
+      this.locomotion +=
+        ((length > 0 ? (this.input.isHeld("sprint") ? 1 : 0.63) : 0) -
+          this.locomotion) *
+        Math.min(1, delta * 12);
+    } else {
+      this.simulation.moveVehicle(
+        headingX,
+        headingZ,
+        this.input.isHeld("sprint") || this.input.isHeld("boost"),
+        delta,
+        (position, desired) =>
+          this.world.resolveMovement("gloam-coast", position, desired),
+      );
+      this.locomotion = length > 0 ? 1 : 0;
+    }
+    this.simulation.setBlocking(this.rightPointerDown);
     this.physicsBody?.setNextKinematicTranslation(state.player);
     this.physicsWorld?.step();
     this.simulation.update(delta);
-
-    if (this.currentRealm !== state.realm) this.buildRealm(state.realm);
-
   }
 
   private updateTour(delta: number) {
-    this.tourElapsed += delta;
-    const segment = Math.floor(this.tourElapsed / 15) % 4;
-    const realms: RealmId[] = ["hub", "verdant", "ashen", "neon"];
-    const targetRealm = realms[segment];
-    if (this.currentRealm !== targetRealm) {
-      this.simulation.state.realm = targetRealm;
-      this.simulation.state.cinematicLabel = REALM_LABELS[targetRealm];
-      this.buildRealm(targetRealm);
-    }
-    if (this.tourElapsed >= 60) {
-      this.tourElapsed = 0;
-    }
+    this.tourElapsed = (this.tourElapsed + delta) % 90;
+    const tour = [
+      { name: "Vesperhold · Cathedral Ward", x: 0, z: 250 },
+      { name: "Greyhaven · Salt Piers", x: -760, z: 455 },
+      { name: "Dunmere · Fever Market", x: -300, z: -165 },
+      { name: "Saint Orla's Reach · Quarantine Chain", x: 760, z: 450 },
+      { name: "Blackthorn · Cliff Keep", x: 650, z: -470 },
+    ];
+    const segment = Math.floor(this.tourElapsed / 18) % tour.length;
+    const site = tour[segment];
+    this.simulation.state.cinematicLabel = site.name;
+    this.simulation.state.region = "gloam-coast";
+    this.simulation.state.player.x = site.x;
+    this.simulation.state.player.z = site.z;
+    this.simulation.state.player.y = this.world.heightAt("gloam-coast", site.x, site.z);
   }
 
   private updateVisuals(delta: number) {
-    const elapsed = this.simulation.state.elapsed + this.tourElapsed;
     const state = this.simulation.state;
-    this.attackAnimation = Math.max(0, this.attackAnimation - delta * 3.2);
-    this.realismWorld?.update(delta, elapsed);
-    this.player.position.set(
+    const elapsed = state.elapsed + this.tourElapsed;
+    this.attackAnimation = Math.max(0, this.attackAnimation - delta * 2.4);
+    const activeCells = this.world.update(
+      delta,
+      elapsed,
+      state.player,
+      state.region,
+      this.quality,
+      state.dayTime,
+      state.weather === "rain" || state.weather === "storm",
+    );
+    this.simulation.setActiveCells(activeCells);
+
+    this.playerRoot.position.set(
       state.player.x,
-      state.player.y - PLAYER_VISUAL_FLOOR_OFFSET,
+      state.player.y - PLAYER_VISUAL_OFFSET,
       state.player.z,
     );
-    this.player.rotation.y = state.playerYaw;
-    this.player.visible = state.realm !== "neon" || !state.inVehicle;
-    const locomotion =
-      state.phase === "playing" &&
-      !state.inVehicle &&
-      (this.input.isHeld("forward") ||
-        this.input.isHeld("backward") ||
-        this.input.isHeld("left") ||
-        this.input.isHeld("right"))
-        ? this.input.isHeld("sprint")
-          ? 1
-          : 0.64
-        : 0;
-    animatePlayer(this.playerCharacter, elapsed, {
-      locomotion,
-      attack: this.attackAnimation,
-    });
-
-    this.vehicle.visible = state.realm === "neon";
-    this.vehicle.position.set(
-      state.player.x,
-      state.inVehicle ? state.player.y + 0.25 : 0.7,
-      state.inVehicle ? state.player.z : 8,
-    );
-    if (state.inVehicle) {
-      this.vehicle.rotation.z =
-        (Number(this.input.isHeld("left")) -
-          Number(this.input.isHeld("right"))) *
-        0.16;
-      this.vehicle.rotation.x =
-        Math.sin(elapsed * 7) * 0.012 -
-        Math.min(0.08, state.vehicleSpeed / 500);
+    this.playerRoot.rotation.y = state.playerYaw;
+    const mounted = state.travelMode === "horse";
+    this.playerRoot.visible =
+      !this.cinematicTour && (!mounted || state.region !== "gloam-coast");
+    if (state.travelMode === "boat") {
+      this.playerRoot.visible = !this.cinematicTour;
+      this.playerRoot.position.y += 0.45;
     }
+    animateKnight(this.knight, elapsed, this.locomotion, this.attackAnimation);
 
-    for (const entry of this.animated) {
-      const t = elapsed * entry.speed + entry.offset;
-      if (entry.kind === "float") {
-        entry.object.position.y = entry.baseY + Math.sin(t) * 0.45;
-        entry.object.rotation.y += delta * entry.speed * 0.35;
-      } else if (entry.kind === "spin") {
-        entry.object.rotation.z += delta * entry.speed;
-        entry.object.rotation.y += delta * entry.speed * 0.24;
-      } else if (entry.kind === "pulse") {
-        const scale = 1 + Math.sin(t) * 0.08;
-        entry.object.scale.setScalar(scale);
-        entry.object.rotation.y += delta * 0.4;
-      } else if (entry.kind === "orbit") {
-        entry.object.position.x = Math.cos(t) * 8;
-        entry.object.position.z = Math.sin(t) * 8;
-        entry.object.position.y = entry.baseY + Math.sin(t * 1.7) * 2;
-      } else if (entry.kind === "drone") {
-        entry.object.position.y = entry.baseY + Math.sin(t * 2) * 1.2;
-        entry.object.position.x += Math.sin(t) * delta * 0.8;
-        entry.object.rotation.y += delta * 1.8;
+    const overworldVisible = state.region === "gloam-coast";
+    for (const actor of state.actors) {
+      const visual = this.actorMeshes.get(actor.id);
+      if (!visual) continue;
+      visual.visible = overworldVisible && actor.active;
+      if (!visual.visible) continue;
+      const height = this.world.heightAt("gloam-coast", actor.position.x, actor.position.z);
+      visual.position.set(actor.position.x, height - PLAYER_VISUAL_OFFSET, actor.position.z);
+      visual.rotation.y = actor.yaw;
+      if (actor.navigationState === "walking") {
+        visual.position.y += Math.abs(Math.sin(elapsed * 5 + actor.yaw)) * 0.035;
+      }
+    }
+    for (const animal of state.animals) {
+      const visual = this.animalMeshes.get(animal.id);
+      if (!visual) continue;
+      visual.visible = overworldVisible && animal.active;
+      if (!visual.visible) continue;
+      let height = this.world.heightAt("gloam-coast", animal.position.x, animal.position.z) - 1.05;
+      if (animal.species === "gull") height += 7 + Math.sin(elapsed * 1.8 + animal.phase) * 2;
+      visual.position.set(animal.position.x, height, animal.position.z);
+      visual.rotation.y = animal.yaw;
+      visual.position.y +=
+        animal.species === "gull"
+          ? 0
+          : Math.abs(Math.sin(elapsed * 4.5 + animal.phase)) * 0.03;
+    }
+    this.syncEnemyVisuals(elapsed);
+    for (const vehicle of state.vehicles) {
+      const visual = this.vehicleMeshes.get(vehicle.id);
+      if (!visual) continue;
+      visual.visible = overworldVisible;
+      visual.position.set(vehicle.position.x, vehicle.position.y, vehicle.position.z);
+      visual.rotation.y = vehicle.yaw;
+      if (vehicle.mode === "horse") {
+        visual.position.y =
+          this.world.heightAt("gloam-coast", vehicle.position.x, vehicle.position.z) - 1.05;
+        visual.position.y += Math.abs(Math.sin(elapsed * 5.5)) * (vehicle.mounted ? 0.08 : 0.015);
       } else {
-        animateWildlife(entry.object, elapsed + entry.offset);
-        entry.object.position.x += Math.cos(t) * delta * 1.8;
-        entry.object.position.z += Math.sin(t * 0.8) * delta * 1.2;
-        entry.object.rotation.y = -t;
+        visual.position.y = 0.4 + Math.sin(elapsed * 1.7 + vehicle.position.x) * 0.08;
+        visual.rotation.z = Math.sin(elapsed * 1.3) * 0.025;
       }
     }
-
-    for (const enemy of state.enemies) {
-      let mesh = this.enemyMeshes.get(enemy.id);
-      if (!mesh && state.realm === "ashen") {
-        mesh = this.buildEnemy(enemy.isBoss);
-        this.enemyMeshes.set(enemy.id, mesh);
-        this.worldRoot.add(mesh);
-      }
-      if (!mesh) continue;
-      mesh.visible = enemy.active;
-      mesh.position.set(enemy.position.x, enemy.position.y, enemy.position.z);
-      mesh.lookAt(state.player.x, enemy.position.y, state.player.z);
-      animateEnemy(mesh, elapsed);
-      const core = mesh.getObjectByName("core") as THREE.Mesh | undefined;
-      if (core) {
-        core.scale.setScalar(
-          0.88 + Math.sin(elapsed * (enemy.isBoss ? 4 : 7)) * 0.12,
-        );
-      }
-    }
-
-    if (state.realm === "finale") {
-      this.worldRoot.rotation.y += delta * 0.035;
-      this.renderer.toneMappingExposure =
-        1.15 + Math.sin(this.finaleElapsed * 0.5) * 0.16;
-    } else if (state.realm === "verdant") {
-      this.renderer.toneMappingExposure =
-        this.quality.preset === "performance" ? 1.08 : 1.24;
+    const environment = this.world.environment(state.region);
+    if (this.quality.features.fog) {
+      this.scene.fog = new THREE.FogExp2(environment.fog, environment.fogDensity);
     } else {
-      this.renderer.toneMappingExposure =
-        this.quality.preset === "performance" ? 1 : 1.08;
+      this.scene.fog = null;
+    }
+    this.scene.background = new THREE.Color(environment.sky);
+    this.renderer.toneMappingExposure =
+      this.quality.preset === "performance" ? 0.98 : state.region === "gloam-coast" ? 1.12 : 0.9;
+  }
+
+  private syncEnemyVisuals(elapsed: number) {
+    const activeIds = new Set(this.simulation.state.enemies.map((entry) => entry.id));
+    for (const [id, visual] of this.enemyMeshes) {
+      if (activeIds.has(id)) continue;
+      this.enemyRoot.remove(visual);
+      disposeObject(visual);
+      this.enemyMeshes.delete(id);
+    }
+    for (const enemy of this.simulation.state.enemies) {
+      let visual = this.enemyMeshes.get(enemy.id);
+      if (!visual) {
+        visual = buildEnemyModel(enemy.role);
+        this.enemyMeshes.set(enemy.id, visual);
+        this.enemyRoot.add(visual);
+      }
+      visual.visible = enemy.active;
+      visual.position.set(
+        enemy.position.x,
+        this.world.heightAt(enemy.region, enemy.position.x, enemy.position.z) - PLAYER_VISUAL_OFFSET,
+        enemy.position.z,
+      );
+      visual.rotation.y = enemy.yaw;
+      visual.position.y += enemy.stagger > 0 ? Math.sin(elapsed * 42) * 0.06 : 0;
+      const scale =
+        enemy.role === "hollow-prior"
+          ? 1.3 + Math.sin(elapsed * 2.2) * 0.03
+          : 1;
+      visual.scale.setScalar(scale);
     }
   }
 
   private updateCamera(delta: number) {
     const state = this.simulation.state;
-    const target = tmpVector.set(
+    const targetHeight =
+      state.travelMode === "horse" ? 2.4 : state.travelMode === "boat" ? 1.9 : 1.45;
+    const target = tmpTarget.set(
       state.player.x,
-      state.player.y + (state.inVehicle ? 1.4 : 1.25),
+      state.player.y + targetHeight,
       state.player.z,
     );
-
-    if (this.cinematicTour || state.realm === "finale") {
-      const time = this.tourElapsed + this.finaleElapsed;
-      const radius = state.realm === "neon" ? 18 : 15;
+    if (this.cinematicTour) {
+      const local = this.tourElapsed % 18;
+      const angle = local * 0.11 + Math.floor(this.tourElapsed / 18);
+      const radius = 52 + Math.sin(local * 0.21) * 12;
       this.camera.position.set(
-        target.x + Math.sin(time * 0.18) * radius,
-        target.y + 7 + Math.sin(time * 0.31) * 2,
-        target.z + Math.cos(time * 0.18) * radius,
+        target.x + Math.sin(angle) * radius,
+        target.y + 18 + Math.sin(local * 0.18) * 6,
+        target.z + Math.cos(angle) * radius,
       );
       this.camera.lookAt(target);
       return;
     }
 
-    const distance = state.inVehicle ? 12 : this.cameraDistance;
-    const desired = new THREE.Vector3(
+    const distance =
+      state.travelMode === "boat" ? 15 : state.travelMode === "horse" ? 12 : this.cameraDistance;
+    tmpDesired.set(
       target.x + Math.sin(this.yaw) * Math.cos(this.pitch) * distance,
-      target.y + 2.2 - Math.sin(this.pitch) * distance,
+      target.y + 2.1 - Math.sin(this.pitch) * distance,
       target.z + Math.cos(this.yaw) * Math.cos(this.pitch) * distance,
     );
-    const smoothing = 1 - Math.exp(-delta * (state.inVehicle ? 4.5 : 8));
-    this.camera.position.lerp(desired, smoothing);
+    const obstructionDistance = this.cameraObstructionDistance(target, tmpDesired);
+    if (obstructionDistance < distance) {
+      tmpDirection.copy(tmpDesired).sub(target).normalize();
+      tmpDesired.copy(target).addScaledVector(tmpDirection, Math.max(1.4, obstructionDistance - 0.5));
+    }
+    const smoothing = 1 - Math.exp(-delta * (obstructionDistance < distance ? 17 : 7.5));
+    this.camera.position.lerp(tmpDesired, smoothing);
     this.camera.lookAt(target);
-    this.camera.fov = THREE.MathUtils.lerp(
-      this.camera.fov,
-      state.inVehicle ? 63 + state.vehicleSpeed * 0.12 : 58,
-      smoothing,
-    );
+    const speed = Math.hypot(state.playerVelocity.x, state.playerVelocity.z);
+    const targetFov = state.travelMode === "foot" ? 58 + Math.min(4, speed * 0.35) : 63 + Math.min(7, speed * 0.4);
+    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, smoothing);
     this.camera.updateProjectionMatrix();
   }
 
-  private buildRealm(realm: RealmId) {
-    this.realismWorld = null;
-    disposeObject(this.worldRoot);
-    this.scene.remove(this.worldRoot);
-    this.worldRoot = new THREE.Group();
-    this.scene.add(this.worldRoot);
-    this.animated = [];
-    this.enemyMeshes.clear();
-    this.currentRealm = realm;
-    this.finaleElapsed = 0;
-    this.resetPhysics();
-
-    if (realm === "hub" || realm === "finale") this.buildHub(realm === "finale");
-    else if (realm === "verdant") this.buildVerdant();
-    else if (realm === "ashen") this.buildAshen();
-    else this.buildNeon();
-
-    if (!this.quality.features.fog) this.scene.fog = null;
-    this.applyQuality();
+  private cameraObstructionDistance(target: THREE.Vector3, desired: THREE.Vector3) {
+    tmpDirection.copy(desired).sub(target);
+    const distance = tmpDirection.length();
+    if (distance <= 0.01) return distance;
+    tmpDirection.normalize();
+    this.raycaster.set(target, tmpDirection);
+    this.raycaster.near = 0.2;
+    this.raycaster.far = distance;
+    const candidates = this.world.collisionMeshes.filter(actuallyVisible);
+    const hits = this.raycaster.intersectObjects(candidates, false);
+    return hits[0]?.distance ?? distance;
   }
 
-  private addBaseLighting(
-    sky: THREE.ColorRepresentation,
-    ground: THREE.ColorRepresentation,
-    intensity = 2.4,
-  ) {
-    const hemisphere = new THREE.HemisphereLight(sky, ground, intensity);
-    this.worldRoot.add(hemisphere);
-    const sun = new THREE.DirectionalLight(0xffffff, intensity * 1.65);
-    sun.position.set(18, 34, 14);
-    sun.castShadow = true;
-    sun.shadow.mapSize.set(
-      this.quality.shadowSize,
-      this.quality.shadowSize,
-    );
-    sun.shadow.camera.left = -44;
-    sun.shadow.camera.right = 44;
-    sun.shadow.camera.top = 44;
-    sun.shadow.camera.bottom = -44;
-    sun.shadow.camera.near = 1;
-    sun.shadow.camera.far = 110;
-    sun.shadow.bias = -0.0006;
-    this.worldRoot.add(sun);
-  }
-
-  private buildHub(finale: boolean) {
-    this.scene.background = new THREE.Color(finale ? 0x08031a : 0x02040d);
-    this.scene.fog = new THREE.FogExp2(
-      finale ? 0x17052e : 0x050817,
-      finale ? 0.012 : 0.018,
-    );
-    this.addBaseLighting(0x737cff, 0x09051a, 2.15);
-    this.worldRoot.add(this.buildSky(0x100737, 0x010208));
-    this.worldRoot.add(this.buildStars(finale ? 1200 : 700, 68, 0xa8b9ff));
-
-    const dais = new THREE.Mesh(
-      new THREE.CylinderGeometry(25, 29, 1.1, 64),
-      standardMaterial(0x11152d, {
-        metalness: 0.72,
-        roughness: 0.28,
-      }),
-    );
-    dais.receiveShadow = true;
-    dais.position.y = -0.55;
-    this.worldRoot.add(dais);
-
-    for (let index = 0; index < 6; index += 1) {
-      const ring = new THREE.Mesh(
-        new THREE.TorusGeometry(4.5 + index * 3.6, 0.045, 8, 128),
-        standardMaterial(index % 2 ? 0x65d9ff : 0xa75cff, {
-          emissive: index % 2 ? 0x188cff : 0x7722ff,
-          emissiveIntensity: finale ? 7 : 3.2,
-          metalness: 0.4,
-          roughness: 0.25,
-        }),
-      );
-      ring.rotation.x = Math.PI / 2;
-      ring.position.y = 0.03;
-      this.worldRoot.add(ring);
-      this.animated.push({
-        object: ring,
-        kind: "spin",
-        baseY: 0,
-        speed: (index % 2 ? -1 : 1) * (0.05 + index * 0.015),
-        offset: index,
-      });
-    }
-
-    const crystal = new THREE.Mesh(
-      new THREE.OctahedronGeometry(finale ? 3.4 : 2.4, 2),
-      standardMaterial(finale ? 0xffd4ff : 0x8fdcff, {
-        emissive: finale ? 0xff20d6 : 0x207cff,
-        emissiveIntensity: finale ? 9 : 5.5,
-        metalness: 0.35,
-        roughness: 0.1,
-        transparent: true,
-        opacity: 0.86,
-      }),
-    );
-    crystal.position.y = finale ? 8 : 5;
-    crystal.castShadow = true;
-    this.worldRoot.add(crystal);
-    this.animated.push({
-      object: crystal,
-      kind: "float",
-      baseY: crystal.position.y,
-      speed: finale ? 1.3 : 0.9,
-      offset: 0,
-    });
-
-    const portalData = [
-      { id: "verdant" as const, color: 0x6dff9a, accent: 0x0a7f4d },
-      { id: "ashen" as const, color: 0xff6a45, accent: 0x7c102d },
-      { id: "neon" as const, color: 0x58d9ff, accent: 0x4522e8 },
-    ];
-    for (const [index, portal] of portalData.entries()) {
-      const position = PORTAL_POSITIONS[portal.id];
-      const portalGroup = this.buildPortal(
-        portal.color,
-        portal.accent,
-        this.simulation.state.completedRealms.includes(portal.id) || finale,
-      );
-      portalGroup.position.set(position.x, 4.2, position.z);
-      portalGroup.rotation.y =
-        Math.atan2(-position.x, -position.z) + Math.PI;
-      this.worldRoot.add(portalGroup);
-      this.animated.push({
-        object: portalGroup,
-        kind: "pulse",
-        baseY: 4.2,
-        speed: 1.2,
-        offset: index * 1.8,
-      });
-    }
-
-    for (let index = 0; index < 12; index += 1) {
-      const angle = (index / 12) * Math.PI * 2;
-      const column = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.5, 0.9, 11, 8),
-        standardMaterial(0x101534, {
-          emissive: index % 3 === 0 ? 0x281665 : 0x000000,
-          emissiveIntensity: 2,
-          metalness: 0.65,
-          roughness: 0.4,
-        }),
-      );
-      column.position.set(Math.cos(angle) * 32, 5.1, Math.sin(angle) * 32);
-      column.rotation.z = Math.sin(angle * 3) * 0.08;
-      column.castShadow = true;
-      this.worldRoot.add(column);
-    }
-
-    if (finale) {
-      const colors = [0x6dff9a, 0xff5a58, 0x58d9ff];
-      for (let index = 0; index < 3; index += 1) {
-        const moon = new THREE.Mesh(
-          new THREE.IcosahedronGeometry(1.2, 2),
-          standardMaterial(colors[index], {
-            emissive: colors[index],
-            emissiveIntensity: 7,
-            roughness: 0.2,
-          }),
-        );
-        moon.position.y = 7 + index * 1.2;
-        this.worldRoot.add(moon);
-        this.animated.push({
-          object: moon,
-          kind: "orbit",
-          baseY: 6 + index * 1.5,
-          speed: 0.36 + index * 0.08,
-          offset: (index / 3) * Math.PI * 2,
-        });
-      }
+  private renderFrame() {
+    if (
+      this.photoPipeline &&
+      this.simulation.state.phase === "photo" &&
+      this.quality.features.depthOfField
+    ) {
+      this.photoPipeline.render();
+    } else if (
+      this.pipeline &&
+      this.quality.features.ambientDepth
+    ) {
+      this.pipeline.render();
+    } else if (
+      this.bloomOnlyPipeline &&
+      this.quality.features.bloom
+    ) {
+      this.bloomOnlyPipeline.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
     }
   }
 
-  private buildVerdant() {
-    this.scene.background = new THREE.Color(0x9bc3d1);
-    this.scene.fog = new THREE.FogExp2(0xc4d9d5, 0.0072);
-    this.realismWorld = buildRealismWorld(this.quality);
-    this.worldRoot.add(this.realismWorld.group);
-
-    for (const [index, target] of VERDANT_TARGETS.entries()) {
-      const beacon = this.buildBeacon(index);
-      beacon.position.set(
-        target.x,
-        this.floorHeight("verdant", target.x, target.z) + 2.4,
-        target.z,
-      );
-      this.worldRoot.add(beacon);
-      this.animated.push({
-        object: beacon,
-        kind: "float",
-        baseY: beacon.position.y,
-        speed: 0.8 + index * 0.16,
-        offset: index * 2,
-      });
-    }
-
-    for (let index = 0; index < 11; index += 1) {
-      const bird = this.buildWildlife(index % 3 === 0 ? 0xfff4d1 : 0x243532);
-      bird.position.set(
-        -28 + index * 5.4,
-        13 + (index % 4) * 1.5,
-        -12 - index * 3.1,
-      );
-      this.worldRoot.add(bird);
-      this.animated.push({
-        object: bird,
-        kind: "wildlife",
-        baseY: bird.position.y,
-        speed: 0.22 + index * 0.018,
-        offset: index,
-      });
-    }
-
-    this.worldRoot.add(
-      this.buildParticleField(
-        Math.floor(this.quality.particleBudget * 0.72),
-        58,
-        0xf0ffd0,
-        0.085,
-      ),
-    );
-  }
-
-  private buildAshen() {
-    this.scene.background = new THREE.Color(0x10080c);
-    this.scene.fog = new THREE.FogExp2(0x2c1114, 0.018);
-    this.addBaseLighting(0xff9c78, 0x1b0a0e, 1.75);
-    this.worldRoot.add(this.buildSky(0x3f1720, 0x080508));
-    this.worldRoot.add(this.buildStars(260, 70, 0xffa278));
-
-    const ground = new THREE.Mesh(
-      new THREE.CylinderGeometry(48, 52, 1.4, 64),
-      standardMaterial(0x241417, {
-        metalness: 0.2,
-        roughness: 0.95,
-      }),
-    );
-    ground.position.y = -0.7;
-    ground.receiveShadow = true;
-    this.worldRoot.add(ground);
-
-    for (let ringIndex = 0; ringIndex < 5; ringIndex += 1) {
-      const ring = new THREE.Mesh(
-        new THREE.TorusGeometry(7 + ringIndex * 7, 0.08, 8, 96),
-        standardMaterial(0x59212a, {
-          emissive: 0x4c0e1d,
-          emissiveIntensity: 1.5,
-          metalness: 0.7,
-          roughness: 0.4,
-        }),
-      );
-      ring.rotation.x = Math.PI / 2;
-      ring.position.y = 0.02;
-      this.worldRoot.add(ring);
-    }
-
-    for (let index = 0; index < 10; index += 1) {
-      const angle = (index / 10) * Math.PI * 2;
-      const radius = index % 2 ? 36 : 42;
-      const tower = this.buildTower(index);
-      tower.position.set(Math.cos(angle) * radius, 0, Math.sin(angle) * radius);
-      tower.rotation.y = -angle;
-      this.worldRoot.add(tower);
-    }
-
-    for (const [index, position] of [
-      [-12, -2],
-      [12, -2],
-      [-12, -24],
-      [12, -24],
-    ].entries()) {
-      const [x, z] = position;
-      const brazier = this.buildBrazier(index);
-      brazier.position.set(x, 0, z);
-      this.worldRoot.add(brazier);
-    }
-
-    for (const enemy of this.simulation.state.enemies) {
-      const mesh = this.buildEnemy(enemy.isBoss);
-      mesh.position.set(enemy.position.x, enemy.position.y, enemy.position.z);
-      this.enemyMeshes.set(enemy.id, mesh);
-      this.worldRoot.add(mesh);
-    }
-
-    const embers = this.buildParticleField(
-      Math.floor(this.quality.particleBudget * 0.78),
-      46,
-      0xff5b33,
-      0.16,
-    );
-    embers.position.y = 5;
-    this.worldRoot.add(embers);
-  }
-
-  private buildNeon() {
-    this.scene.background = new THREE.Color(0x01020a);
-    this.scene.fog = new THREE.FogExp2(0x07103a, 0.012);
-    this.addBaseLighting(0x667bff, 0x020310, 1.9);
-    this.worldRoot.add(this.buildSky(0x101d5c, 0x010106));
-    this.worldRoot.add(this.buildStars(900, 95, 0x7aa8ff));
-
-    const road = new THREE.Mesh(
-      new THREE.BoxGeometry(25, 0.7, 230),
-      standardMaterial(0x080b1e, {
-        metalness: 0.86,
-        roughness: 0.23,
-      }),
-    );
-    road.position.set(0, -0.35, -88);
-    road.receiveShadow = true;
-    this.worldRoot.add(road);
-
-    for (let index = 0; index < 46; index += 1) {
-      const z = 10 - index * 5;
-      const panel = new THREE.Mesh(
-        new THREE.BoxGeometry(index % 4 === 0 ? 18 : 7, 0.06, 0.18),
-        standardMaterial(index % 2 ? 0x17d7ff : 0x9d4dff, {
-          emissive: index % 2 ? 0x17a8ff : 0x7d24ff,
-          emissiveIntensity: 6,
-          metalness: 0.35,
-          roughness: 0.15,
-        }),
-      );
-      panel.position.set(0, 0.05, z);
-      this.worldRoot.add(panel);
-    }
-
-    const random = seededRandom(4096);
-    for (let index = 0; index < 44; index += 1) {
-      const z = 12 - index * 5.6;
-      for (const side of [-1, 1]) {
-        const column = new THREE.Mesh(
-          new THREE.BoxGeometry(
-            1.2 + random() * 1.4,
-            7 + random() * 15,
-            1.2 + random(),
-          ),
-          standardMaterial(0x080e2f, {
-            emissive: index % 3 ? 0x06113f : 0x28115c,
-            emissiveIntensity: 1.7,
-            metalness: 0.78,
-            roughness: 0.28,
-          }),
-        );
-        column.position.set(
-          side * (15 + random() * 14),
-          column.geometry.parameters.height / 2 - 0.2,
-          z,
-        );
-        column.castShadow = true;
-        this.worldRoot.add(column);
-      }
-    }
-
-    for (const [index, gate] of NEON_GATES.entries()) {
-      const group = new THREE.Group();
-      const ring = new THREE.Mesh(
-        new THREE.TorusGeometry(4.6, 0.22, 12, 64),
-        standardMaterial(index % 2 ? 0xff4dff : 0x3ee7ff, {
-          emissive: index % 2 ? 0xd20aff : 0x00bfff,
-          emissiveIntensity: 8,
-          metalness: 0.45,
-          roughness: 0.12,
-        }),
-      );
-      group.add(ring);
-      group.position.set(gate.x, 5.1, gate.z);
-      this.worldRoot.add(group);
-      this.animated.push({
-        object: group,
-        kind: "spin",
-        baseY: 5.1,
-        speed: index % 2 ? -0.55 : 0.55,
-        offset: index,
-      });
-    }
-
-    for (let index = 0; index < 9; index += 1) {
-      const drone = this.buildDrone(index);
-      drone.position.set(
-        index % 2 ? -10 : 10,
-        5 + (index % 3) * 2,
-        -20 - index * 18,
-      );
-      this.worldRoot.add(drone);
-      this.animated.push({
-        object: drone,
-        kind: "drone",
-        baseY: drone.position.y,
-        speed: 0.7 + index * 0.08,
-        offset: index,
-      });
-    }
-
-    const tunnel = new THREE.Mesh(
-      new THREE.TorusGeometry(9, 1.2, 16, 96),
-      standardMaterial(0xffffff, {
-        emissive: 0xb846ff,
-        emissiveIntensity: 10,
-        metalness: 0.2,
-        roughness: 0.08,
-        transparent: true,
-        opacity: 0.86,
-      }),
-    );
-    tunnel.position.set(0, 6, -190);
-    this.worldRoot.add(tunnel);
-    this.animated.push({
-      object: tunnel,
-      kind: "pulse",
-      baseY: 6,
-      speed: 2.2,
-      offset: 0,
-    });
-
-    this.worldRoot.add(
-      this.buildParticleField(
-        this.quality.particleBudget,
-        74,
-        0x5d8cff,
-        0.1,
-      ),
-    );
-  }
-
-  private buildPlayer() {
-    return buildPlayerCharacter();
-  }
-
-  private buildVehicle() {
-    const group = new THREE.Group();
-    const shell = standardMaterial(0x101633, {
-      metalness: 0.85,
-      roughness: 0.18,
-    });
-    const glow = standardMaterial(0xe7f8ff, {
-      emissive: 0x1d90ff,
-      emissiveIntensity: 8,
-      metalness: 0.25,
-      roughness: 0.08,
-    });
-    const hull = new THREE.Mesh(
-      new THREE.CapsuleGeometry(0.75, 2.5, 8, 18),
-      shell,
-    );
-    hull.rotation.x = Math.PI / 2;
-    hull.castShadow = true;
-    const wing = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.16, 1.1), shell);
-    wing.position.z = 0.3;
-    wing.castShadow = true;
-    const engineLeft = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.23, 0.46, 1.5, 16),
-      glow,
-    );
-    engineLeft.rotation.x = Math.PI / 2;
-    engineLeft.position.set(-1.55, 0, 0.5);
-    const engineRight = engineLeft.clone();
-    engineRight.position.x = 1.55;
-    group.add(hull, wing, engineLeft, engineRight);
-    return group;
-  }
-
-  private buildPortal(
-    color: THREE.ColorRepresentation,
-    accent: THREE.ColorRepresentation,
-    restored: boolean,
-  ) {
-    const group = new THREE.Group();
-    const outer = new THREE.Mesh(
-      new THREE.TorusGeometry(3.25, 0.28, 18, 80),
-      standardMaterial(color, {
-        emissive: color,
-        emissiveIntensity: restored ? 7 : 3.8,
-        metalness: 0.52,
-        roughness: 0.16,
-      }),
-    );
-    const inner = new THREE.Mesh(
-      new THREE.CircleGeometry(2.94, 64),
-      standardMaterial(accent, {
-        emissive: accent,
-        emissiveIntensity: restored ? 5 : 2.8,
-        transparent: true,
-        opacity: 0.42,
-        metalness: 0.25,
-        roughness: 0.2,
-        side: THREE.DoubleSide,
-      }),
-    );
-    const crown = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.52, 1),
-      standardMaterial(color, {
-        emissive: color,
-        emissiveIntensity: 6,
-        roughness: 0.18,
-      }),
-    );
-    crown.position.y = 4.1;
-    group.add(outer, inner, crown);
-    return group;
-  }
-
-  private buildBeacon(index: number) {
-    const group = new THREE.Group();
-    const colors = [0x75ffb1, 0xe6ff7a, 0x63d9ff];
-    const color = colors[index % colors.length];
-    const crystal = new THREE.Mesh(
-      new THREE.OctahedronGeometry(1.3, 2),
-      standardMaterial(color, {
-        emissive: color,
-        emissiveIntensity: 5,
-        metalness: 0.25,
-        roughness: 0.15,
-        transparent: true,
-        opacity: 0.9,
-      }),
-    );
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(2, 0.09, 10, 64),
-      standardMaterial(color, {
-        emissive: color,
-        emissiveIntensity: 6,
-        roughness: 0.15,
-      }),
-    );
-    ring.rotation.x = Math.PI / 2;
-    group.add(crystal, ring);
-    return group;
-  }
-
-  private buildWildlife(color: THREE.ColorRepresentation) {
-    return buildWildlifeCharacter(color);
-  }
-
-  private buildTower(index: number) {
-    const group = new THREE.Group();
-    const stone = standardMaterial(index % 2 ? 0x26161d : 0x301a22, {
-      metalness: 0.12,
-      roughness: 0.88,
-    });
-    const base = new THREE.Mesh(
-      new THREE.CylinderGeometry(2.2, 2.8, 12 + (index % 3) * 4, 8),
-      stone,
-    );
-    base.position.y = 6 + (index % 3) * 2;
-    base.castShadow = true;
-    const crown = new THREE.Mesh(
-      new THREE.ConeGeometry(3.1, 4.2, 8),
-      standardMaterial(0x190c12, {
-        emissive: 0x3a0714,
-        emissiveIntensity: 1.6,
-        roughness: 0.72,
-      }),
-    );
-    crown.position.y = 14 + (index % 3) * 4;
-    crown.castShadow = true;
-    group.add(base, crown);
-    return group;
-  }
-
-  private buildBrazier(index: number) {
-    const group = new THREE.Group();
-    const base = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.65, 0.9, 2.4, 8),
-      standardMaterial(0x2b1a1d, {
-        metalness: 0.7,
-        roughness: 0.32,
-      }),
-    );
-    base.position.y = 1.2;
-    const flame = new THREE.Mesh(
-      new THREE.ConeGeometry(0.58, 1.8, 12),
-      standardMaterial(0xffc56b, {
-        emissive: 0xff3c0c,
-        emissiveIntensity: 7,
-        transparent: true,
-        opacity: 0.82,
-        roughness: 0.16,
-      }),
-    );
-    flame.position.y = 3.1;
-    const light = new THREE.PointLight(0xff5522, 14, 19, 2);
-    light.position.y = 3.2;
-    group.add(base, flame, light);
-    this.animated.push({
-      object: flame,
-      kind: "pulse",
-      baseY: 3.1,
-      speed: 4.5,
-      offset: index,
-    });
-    return group;
-  }
-
-  private buildEnemy(boss: boolean) {
-    return buildEnemyCharacter(boss);
-  }
-
-  private buildDrone(index: number) {
-    const group = new THREE.Group();
-    const shell = standardMaterial(0x0b1230, {
-      metalness: 0.9,
-      roughness: 0.18,
-    });
-    const glow = standardMaterial(index % 2 ? 0xff5cff : 0x62e9ff, {
-      emissive: index % 2 ? 0xff14cc : 0x10b8ff,
-      emissiveIntensity: 7,
-      roughness: 0.1,
-    });
-    const body = new THREE.Mesh(new THREE.OctahedronGeometry(0.75, 1), shell);
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(1.25, 0.1, 8, 32),
-      glow,
-    );
-    ring.rotation.x = Math.PI / 2;
-    group.add(body, ring);
-    return group;
-  }
-
-  private buildSky(top: number, bottom: number) {
-    const geometry = new THREE.SphereGeometry(180, 32, 18);
-    const positions = geometry.attributes.position;
-    const colors: number[] = [];
-    const topColor = new THREE.Color(top);
-    const bottomColor = new THREE.Color(bottom);
-    for (let index = 0; index < positions.count; index += 1) {
-      const amount = THREE.MathUtils.clamp(
-        (positions.getY(index) / 180 + 1) / 2,
-        0,
-        1,
-      );
-      const color = bottomColor.clone().lerp(topColor, amount);
-      colors.push(color.r, color.g, color.b);
-    }
-    geometry.setAttribute(
-      "color",
-      new THREE.Float32BufferAttribute(colors, 3),
-    );
-    return new THREE.Mesh(
-      geometry,
-      new THREE.MeshBasicMaterial({
-        vertexColors: true,
-        side: THREE.BackSide,
-        depthWrite: false,
-        fog: false,
-      }),
-    );
-  }
-
-  private buildStars(
-    count: number,
-    radius: number,
-    color: THREE.ColorRepresentation,
-  ) {
-    const random = seededRandom(count * 91 + radius);
-    const positions = new Float32Array(count * 3);
-    for (let index = 0; index < count; index += 1) {
-      const theta = random() * Math.PI * 2;
-      const phi = Math.acos(2 * random() - 1);
-      const r = radius * (0.7 + random() * 0.3);
-      positions[index * 3] = Math.sin(phi) * Math.cos(theta) * r;
-      positions[index * 3 + 1] =
-        Math.abs(Math.cos(phi) * r) * 0.75 + 2;
-      positions[index * 3 + 2] = Math.sin(phi) * Math.sin(theta) * r;
-    }
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    return new THREE.Points(
-      geometry,
-      new THREE.PointsMaterial({
-        color,
-        size: 0.17,
-        transparent: true,
-        opacity: 0.8,
-        depthWrite: false,
-        fog: false,
-      }),
-    );
-  }
-
-  private buildParticleField(
-    count: number,
-    radius: number,
-    color: THREE.ColorRepresentation,
-    size: number,
-  ) {
-    const random = seededRandom(count * 13 + Math.floor(radius));
-    const positions = new Float32Array(count * 3);
-    for (let index = 0; index < count; index += 1) {
-      positions[index * 3] = (random() - 0.5) * radius * 2;
-      positions[index * 3 + 1] = random() * 18 + 0.6;
-      positions[index * 3 + 2] = (random() - 0.5) * radius * 2;
-    }
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    const points = new THREE.Points(
-      geometry,
-      new THREE.PointsMaterial({
-        color,
-        size,
-        transparent: true,
-        opacity: this.quality.features.particles ? 0.78 : 0,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      }),
-    );
-    this.animated.push({
-      object: points,
-      kind: "spin",
-      baseY: 0,
-      speed: 0.025,
-      offset: 0,
-    });
-    return points;
-  }
-
-  private floorHeight(realm: RealmId, x: number, z: number) {
-    if (realm === "verdant") {
-      return realismTerrainHeight(x, z) + 1.05;
-    }
-    return realm === "neon" ? 1 : 1.05;
+  private applyEnvironment() {
+    const environment = this.world.environment(this.simulation.state.region);
+    this.scene.background = new THREE.Color(environment.sky);
+    this.scene.fog = this.quality.features.fog
+      ? new THREE.FogExp2(environment.fog, environment.fogDensity)
+      : null;
   }
 
   private applyQuality() {
     if (!this.renderer) return;
-    const pixelRatio = Math.min(
-      window.devicePixelRatio || 1,
-      this.quality.renderScale,
+    this.renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio || 1, this.quality.renderScale),
     );
-    this.renderer.setPixelRatio(pixelRatio);
-    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.enabled = this.quality.shadowSize > 0;
     if (this.bloomNode) {
       this.bloomNode.strength.value = this.quality.features.bloom
-        ? this.currentRealm === "verdant"
-          ? this.quality.preset === "ultra"
-            ? 0.38
-            : 0.28
-          : this.quality.preset === "ultra"
-            ? 0.62
-            : 0.44
+        ? this.quality.preset === "ultra"
+          ? 0.34
+          : 0.24
         : 0;
-      this.bloomNode.radius.value =
-        this.quality.preset === "performance" ? 0.12 : 0.22;
+      this.bloomNode.radius.value = 0.2;
+    }
+    if (this.bloomOnlyNode) {
+      this.bloomOnlyNode.strength.value = this.quality.features.bloom
+        ? this.quality.preset === "ultra"
+          ? 0.3
+          : 0.2
+        : 0;
+      this.bloomOnlyNode.radius.value = 0.18;
     }
     if (this.photoBloomNode) {
-      this.photoBloomNode.strength.value = this.quality.features.bloom
-        ? this.currentRealm === "verdant"
-          ? 0.2
-          : 0.32
-        : 0;
-      this.photoBloomNode.radius.value = 0.18;
+      this.photoBloomNode.strength.value = this.quality.features.bloom ? 0.22 : 0;
     }
     if (this.ambientDepthStrength) {
       this.ambientDepthStrength.value = this.quality.features.ambientDepth
         ? this.quality.preset === "ultra"
-          ? 0.92
-          : 0.74
+          ? 0.9
+          : 0.72
         : 0;
     }
     if (this.ambientOcclusion) {
       this.ambientOcclusion.resolutionScale =
         this.quality.preset === "ultra" ? 0.66 : 0.5;
       this.ambientOcclusion.samples.value =
-        this.quality.preset === "ultra" ? 16 : 10;
-      this.ambientOcclusion.radius.value =
-        this.currentRealm === "verdant" ? 0.42 : 0.3;
+        this.quality.preset === "ultra" ? 14 : 9;
     }
-    this.realismWorld?.setReflections(this.quality.features.reflections);
-    if (this.quality.features.fog) {
-      if (!this.scene.fog) {
-        this.scene.fog = new THREE.FogExp2(0x050817, 0.012);
-      }
-    } else {
-      this.scene.fog = null;
-    }
+    this.world.setReflections(this.quality.features.reflections);
+    this.applyEnvironment();
     this.resize();
   }
 
-  private rebuildParticlesIfNeeded() {
-    if (this.currentRealm) this.buildRealm(this.currentRealm);
+  private persistSave() {
+    if (
+      typeof localStorage === "undefined" ||
+      this.simulation.state.phase === "menu" ||
+      this.simulation.state.phase === "cinematic"
+    ) {
+      return;
+    }
+    const state = this.simulation.state;
+    const save: SavedGameV2 = {
+      version: 2,
+      savedAt: Date.now(),
+      region: state.region,
+      player: structuredClone(state.player),
+      playerYaw: state.playerYaw,
+      checkpoint: structuredClone(state.checkpoint),
+      quest: structuredClone(state.quest),
+      discoveries: [...state.discoveries],
+      vehicles: structuredClone(state.vehicles),
+      health: state.health,
+      score: state.score,
+      elapsed: state.elapsed,
+      preferences: {
+        preset: this.quality.preset,
+        masterVolume: 0.8,
+        mouseSensitivity: 1,
+      },
+    };
+    saveGame(localStorage, save);
+  }
+
+  private savePreferences() {
+    if (typeof localStorage === "undefined") return;
+    try {
+      localStorage.setItem(
+        LEGACY_PREFERENCES_KEY,
+        JSON.stringify({ preset: this.quality.preset }),
+      );
+    } catch {
+      // Preference storage may be unavailable in private browsing.
+    }
   }
 
   private resize = () => {
+    if (!this.renderer) return;
     const width = Math.max(1, this.canvas.clientWidth);
     const height = Math.max(1, this.canvas.clientHeight);
     this.renderer.setSize(width, height, false);
@@ -1614,9 +1189,7 @@ export class FracturedRealmsEngine {
 
   private onPointerMove = (event: PointerEvent) => {
     const phase = this.simulation.state.phase;
-    if (this.inputBlocked || (phase !== "playing" && phase !== "photo")) {
-      return;
-    }
+    if (this.inputBlocked || (phase !== "playing" && phase !== "photo")) return;
     let movementX = event.movementX;
     let movementY = event.movementY;
     if (document.pointerLockElement !== this.canvas && this.pointerDown) {
@@ -1627,11 +1200,7 @@ export class FracturedRealmsEngine {
     }
     if (document.pointerLockElement === this.canvas || this.pointerDown) {
       this.yaw -= movementX * 0.0025;
-      this.pitch = THREE.MathUtils.clamp(
-        this.pitch - movementY * 0.002,
-        -0.7,
-        0.38,
-      );
+      this.pitch = THREE.MathUtils.clamp(this.pitch - movementY * 0.002, -0.72, 0.36);
       this.markInput();
     }
   };
@@ -1642,9 +1211,12 @@ export class FracturedRealmsEngine {
     this.lastPointerX = event.clientX;
     this.lastPointerY = event.clientY;
     this.markInput();
-    if (event.button === 0 && this.simulation.state.realm === "ashen") {
-      this.simulation.attack(false);
+    if (event.button === 0 && this.simulation.requestAttack(false)) {
       this.attackAnimation = 1;
+    }
+    if (event.button === 2) {
+      this.rightPointerDown = true;
+      this.simulation.setBlocking(true);
     }
     if (
       document.pointerLockElement !== this.canvas &&
@@ -1654,8 +1226,12 @@ export class FracturedRealmsEngine {
     }
   };
 
-  private onPointerUp = () => {
+  private onPointerUp = (event: PointerEvent) => {
     this.pointerDown = false;
+    if (event.button === 2) {
+      this.rightPointerDown = false;
+      this.simulation.setBlocking(false);
+    }
   };
 
   private onWheel = (event: WheelEvent) => {
@@ -1665,7 +1241,7 @@ export class FracturedRealmsEngine {
     const capped = THREE.MathUtils.clamp(event.deltaY, -80, 80);
     this.cameraDistance = THREE.MathUtils.clamp(
       this.cameraDistance + capped * 0.014,
-      4.8,
+      4.5,
       13,
     );
     this.markInput();
@@ -1676,10 +1252,17 @@ export class FracturedRealmsEngine {
   private onContextLost = (event: Event) => {
     event.preventDefault();
     if (this.destroyed) return;
+    this.lifecycle = "lost";
+    this.performance.rendererState = "lost";
     this.renderer.setAnimationLoop(null);
     this.callbacks.onError(
-      "The graphics context was lost. Reload safely to rebuild the active realm.",
+      "GLOAM-GPU-01: Graphics context lost. Waiting for restoration; campaign simulation is preserved.",
     );
+  };
+
+  private onContextRestored = () => {
+    if (this.destroyed) return;
+    void this.recoverRenderer("WebGL context restored");
   };
 
   private onCanvasKeyDown = () => this.markInput();
@@ -1693,6 +1276,7 @@ export class FracturedRealmsEngine {
     this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
     this.canvas.addEventListener("contextmenu", this.onContextMenu);
     this.canvas.addEventListener("webglcontextlost", this.onContextLost);
+    this.canvas.addEventListener("webglcontextrestored", this.onContextRestored);
   }
 
   private detachEvents() {
@@ -1704,6 +1288,7 @@ export class FracturedRealmsEngine {
     this.canvas.removeEventListener("wheel", this.onWheel);
     this.canvas.removeEventListener("contextmenu", this.onContextMenu);
     this.canvas.removeEventListener("webglcontextlost", this.onContextLost);
+    this.canvas.removeEventListener("webglcontextrestored", this.onContextRestored);
   }
 
   private markInput() {
@@ -1712,10 +1297,10 @@ export class FracturedRealmsEngine {
   }
 
   private emitSnapshot(force = false) {
-    if (!force && this.destroyed) return;
-    const stateCopy = structuredClone(this.simulation.state);
+    if ((!force && this.destroyed) || !this.callbacks) return;
+    const state = structuredClone(this.simulation.state);
     const snapshot: GameSnapshot = {
-      ...stateCopy,
+      ...state,
       quality: {
         ...this.quality,
         features: { ...this.quality.features },
@@ -1724,21 +1309,8 @@ export class FracturedRealmsEngine {
     };
     this.callbacks.onSnapshot(snapshot);
   }
-
-  private loadPreferences(): QualityStorage {
-    try {
-      return JSON.parse(
-        localStorage.getItem("dreamer-preferences") ?? "{}",
-      ) as QualityStorage;
-    } catch {
-      return {};
-    }
-  }
-
-  private savePreferences() {
-    localStorage.setItem(
-      "dreamer-preferences",
-      JSON.stringify({ preset: this.quality.preset }),
-    );
-  }
 }
+
+// Keep the original public name as a compatibility alias for the React shell
+// and any saved local demo integrations.
+export { GloamCoastEngine as FracturedRealmsEngine };

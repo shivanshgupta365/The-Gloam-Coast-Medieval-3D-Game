@@ -29,12 +29,16 @@ test("server-renders the Dreamer game shell", async () => {
   const response = await render();
   assert.equal(response.status, 200);
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
+  assert.equal(response.headers.get("x-frame-options"), "DENY");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  assert.match(response.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
+  assert.match(response.headers.get("content-security-policy") ?? "", /wasm-unsafe-eval/);
 
   const html = await response.text();
-  assert.match(html, /<title>Dreamer: Fractured Realms · Dreamer<\/title>/i);
+  assert.match(html, /<title>Dreamer: The Gloam Coast · Dreamer<\/title>/i);
   assert.match(html, /data-testid="game-shell"/i);
   assert.match(html, /Dreamer/);
-  assert.match(html, /Fractured Realms/);
+  assert.match(html, /The Gloam Coast/);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape/i);
 });
 
@@ -46,7 +50,7 @@ test("removes the disposable starter preview", async () => {
   ]);
 
   assert.match(page, /<GameExperience \/>/);
-  assert.match(layout, /Dreamer: Fractured Realms/);
+  assert.match(layout, /Dreamer: The Gloam Coast/);
   assert.doesNotMatch(packageJson, /react-loading-skeleton/);
   await assert.rejects(
     access(new URL("../app/_sites-preview", templateRoot)),

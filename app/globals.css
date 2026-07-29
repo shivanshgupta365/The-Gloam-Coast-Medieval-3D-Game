@@ -1,13 +1,13 @@
 @import "tailwindcss";
 
 :root {
-  --ink: #f5f4ee;
-  --muted: rgba(229, 235, 246, 0.62);
-  --panel: rgba(5, 9, 18, 0.76);
-  --panel-strong: rgba(4, 7, 14, 0.94);
-  --line: rgba(222, 237, 255, 0.16);
-  --accent: #76e8ff;
-  --accent-rgb: 118, 232, 255;
+  --ink: #f0ece1;
+  --muted: rgba(230, 224, 210, 0.64);
+  --panel: rgba(14, 15, 16, 0.78);
+  --panel-strong: rgba(11, 12, 13, 0.95);
+  --line: rgba(238, 226, 200, 0.16);
+  --accent: #c7a76a;
+  --accent-rgb: 199, 167, 106;
   --danger: #ff6e56;
   --serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
   --sans: "Avenir Next", Avenir, "Helvetica Neue", Helvetica, Arial, sans-serif;
@@ -44,30 +44,25 @@ button {
   inset: 0;
   isolation: isolate;
   overflow: hidden;
-  background: #02030a;
+  background: #101619;
   color: var(--ink);
-  --accent: #76e8ff;
-  --accent-rgb: 118, 232, 255;
+  --accent: #c7a76a;
+  --accent-rgb: 199, 167, 106;
 }
 
-.game-shell.realm-verdant {
-  --accent: #90ffb6;
-  --accent-rgb: 144, 255, 182;
+.game-shell.region-saint-varra-ossuary {
+  --accent: #b3a889;
+  --accent-rgb: 179, 168, 137;
 }
 
-.game-shell.realm-ashen {
-  --accent: #ff8063;
-  --accent-rgb: 255, 128, 99;
+.game-shell.region-drowned-abbey {
+  --accent: #7fb0b3;
+  --accent-rgb: 127, 176, 179;
 }
 
-.game-shell.realm-neon {
-  --accent: #6fdcff;
-  --accent-rgb: 111, 220, 255;
-}
-
-.game-shell.realm-finale {
-  --accent: #f6a8ff;
-  --accent-rgb: 246, 168, 255;
+.game-shell.region-blackthorn-plague-vault {
+  --accent: #b46e68;
+  --accent-rgb: 180, 110, 104;
 }
 
 .game-canvas {
@@ -90,7 +85,7 @@ button {
 
 .scanlines {
   z-index: 2;
-  opacity: 0.09;
+  opacity: 0.035;
   background:
     linear-gradient(rgba(255,255,255,0.025) 50%, transparent 50%) 0 0 / 100% 4px;
   mix-blend-mode: soft-light;
@@ -99,8 +94,8 @@ button {
 .vignette {
   z-index: 3;
   background:
-    radial-gradient(circle at 50% 48%, transparent 43%, rgba(0, 0, 8, 0.42) 88%, rgba(0, 0, 4, 0.78) 100%),
-    linear-gradient(180deg, rgba(0,0,8,0.23), transparent 24%, transparent 72%, rgba(0,0,8,0.36));
+    radial-gradient(circle at 50% 48%, transparent 46%, rgba(7, 8, 8, 0.38) 88%, rgba(3, 4, 4, 0.74) 100%),
+    linear-gradient(180deg, rgba(6,8,9,0.22), transparent 24%, transparent 72%, rgba(5,6,6,0.38));
 }
 
 .brand-lockup,
@@ -223,8 +218,8 @@ button {
   align-items: center;
   justify-content: center;
   background:
-    radial-gradient(circle at 50% 48%, rgba(36, 49, 105, 0.33), transparent 27%),
-    #02030a;
+    radial-gradient(circle at 50% 48%, rgba(91, 76, 54, 0.34), transparent 29%),
+    #101518;
   text-align: center;
 }
 
@@ -254,8 +249,8 @@ button {
 .loading-track span {
   display: block;
   height: 100%;
-  background: linear-gradient(90deg, #746aff, #79f1ff);
-  box-shadow: 0 0 14px rgba(121,241,255,0.7);
+  background: linear-gradient(90deg, #776244, #d6be86);
+  box-shadow: 0 0 14px rgba(214,190,134,0.58);
   transition: width 220ms ease;
 }
 
@@ -297,8 +292,8 @@ button {
   width: 13px;
   height: 13px;
   transform: translate(-50%, -50%) rotate(45deg);
-  background: #b9f5ff;
-  box-shadow: 0 0 30px #47cfff, 0 0 70px rgba(114, 79, 255, 0.9);
+  background: #eadbb7;
+  box-shadow: 0 0 30px #c49c56, 0 0 70px rgba(126, 91, 54, 0.8);
 }
 
 @keyframes orbit-turn {
@@ -339,6 +334,7 @@ button {
 
 .menu-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
 }
@@ -434,9 +430,9 @@ button {
   box-shadow: 0 0 16px currentColor;
 }
 
-.verdant-swatch { color: #6dff9a; background: #6dff9a; }
-.ashen-swatch { color: #ff6a45; background: #ff6a45; }
-.neon-swatch { color: #58d9ff; background: #58d9ff; }
+.city-swatch { color: #c7a76a; background: #c7a76a; }
+.port-swatch { color: #729aa1; background: #729aa1; }
+.dungeon-swatch { color: #8c5c58; background: #8c5c58; }
 
 .menu-footnote {
   margin-top: 14px;
@@ -556,7 +552,7 @@ button {
 }
 
 .energy-fill {
-  background: linear-gradient(90deg, #5c69ff, var(--accent));
+  background: linear-gradient(90deg, #6f5537, var(--accent));
   box-shadow: 0 0 10px rgba(var(--accent-rgb),0.75);
 }
 
@@ -635,6 +631,24 @@ button {
   background: var(--accent);
   box-shadow: 0 0 10px var(--accent);
   content: "";
+}
+
+.dialogue-bark {
+  position: absolute;
+  z-index: 12;
+  left: 50%;
+  bottom: 104px;
+  width: min(620px, 66vw);
+  padding: 16px 21px;
+  transform: translateX(-50%);
+  border-top: 1px solid rgba(var(--accent-rgb), 0.55);
+  background: linear-gradient(90deg, rgba(10, 11, 12, 0.25), rgba(10, 11, 12, 0.9), rgba(10, 11, 12, 0.25));
+  color: #eee7d7;
+  font-family: var(--serif);
+  font-size: 16px;
+  line-height: 1.5;
+  text-align: center;
+  text-shadow: 0 2px 10px #000;
 }
 
 .control-ribbon {
@@ -1147,6 +1161,72 @@ kbd {
   background: #060a13;
 }
 
+.journal-card {
+  width: min(780px, calc(100vw - 50px));
+  max-height: min(780px, calc(100vh - 56px));
+  overflow: auto;
+}
+
+.journal-list {
+  display: grid;
+}
+
+.journal-list article {
+  display: grid;
+  grid-template-columns: 44px 1fr 72px;
+  gap: 14px;
+  align-items: center;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+  color: rgba(255,255,255,0.38);
+}
+
+.journal-list article.active {
+  background: rgba(var(--accent-rgb),0.08);
+  color: var(--ink);
+}
+
+.journal-list article.complete {
+  color: rgba(255,255,255,0.62);
+}
+
+.journal-list article > small,
+.journal-list article > span {
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 8px;
+  text-transform: uppercase;
+}
+
+.journal-list article > span {
+  text-align: right;
+}
+
+.journal-list strong {
+  display: block;
+  font-family: var(--serif);
+  font-size: 18px;
+  font-weight: 400;
+}
+
+.journal-list p {
+  margin: 4px 0 0;
+  color: rgba(255,255,255,0.45);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.journal-card > footer {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 18px;
+  color: rgba(255,255,255,0.38);
+  font-family: var(--mono);
+  font-size: 8px;
+  text-transform: uppercase;
+}
+
 .controls-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -1267,6 +1347,24 @@ kbd {
   cursor: pointer;
 }
 
+.error-overlay button + button {
+  margin-left: 7px;
+}
+
+.runtime-notice {
+  position: fixed;
+  right: 1.25rem;
+  bottom: 1.25rem;
+  z-index: 80;
+  max-width: min(30rem, calc(100vw - 2.5rem));
+  border: 1px solid rgba(204, 171, 112, 0.34);
+  background: rgba(12, 17, 18, 0.92);
+  color: #e3d7bf;
+  padding: 0.8rem 1rem;
+  font: 500 0.76rem/1.45 var(--font-mono);
+  box-shadow: 0 1rem 3rem rgba(0, 0, 0, 0.35);
+}
+
 @media (max-width: 1050px) {
   .menu-panel {
     width: 60vw;
@@ -1314,4 +1412,3 @@ kbd {
     transition-duration: 0.01ms !important;
   }
 }
-
