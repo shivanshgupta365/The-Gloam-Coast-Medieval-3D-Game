@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="./docs/showcase/gloam-coast-readme-banner.svg" alt="The Gloam Coast — where bells end, the tide remembers" width="100%" />
+</p>
+
 <h1 align="center">THE GLOAM COAST</h1>
 
-<h3 align="center"><em>Where bells end, the tide remembers.</em></h3>
+<h3 align="center">A dark medieval kingdom. One uninterrupted journey.</h3>
 
 <p align="center">
   A connected dark-medieval adventure across cathedral cities, plague markets,<br />
@@ -26,12 +30,12 @@
 > content, Developer ID signing, Apple notarization and the release checks
 > documented in this repository.
 
-## Product showcase
+## Five views from the playable world
 
 <p align="center">
   <img src="./output/playwright/gloam-menu.png" alt="The Gloam Coast opening screen over the playable Vesperhold district" width="100%" />
 </p>
-<p align="center"><sub><strong>BEGIN THE INVESTIGATION</strong> — enter the real-time world or launch the deterministic 120-second tour.</sub></p>
+<p align="center"><sub><strong>01 · OPENING EXPERIENCE</strong> — enter the real-time world or launch the deterministic 120-second tour.</sub></p>
 
 <table>
   <tr>
@@ -39,20 +43,20 @@
     <td width="50%"><img src="./output/playwright/gloam-bellcross-validated.png" alt="The knight exploring Bellcross village" /></td>
   </tr>
   <tr>
-    <td align="center"><strong>Vesperhold</strong><br /><sub>Cathedral streets, markets and the first investigation.</sub></td>
-    <td align="center"><strong>Bellcross</strong><br /><sub>A living farming village along the King's Road.</sub></td>
+    <td align="center"><strong>02 · VESPERHOLD</strong><br /><sub>Cathedral streets, markets and the first investigation.</sub></td>
+    <td align="center"><strong>03 · BELLCROSS</strong><br /><sub>A living farming village along the King's Road.</sub></td>
   </tr>
   <tr>
     <td width="50%"><img src="./output/playwright/gloam-guilds.png" alt="Lantern Company and Salt Ledger guild interface" /></td>
     <td width="50%"><img src="./output/playwright/gloam-final-map.png" alt="Parchment map of the connected Gloam Coast kingdom" /></td>
   </tr>
   <tr>
-    <td align="center"><strong>Guild life</strong><br /><sub>Investigation contracts, merchant work, ranks and reputation.</sub></td>
-    <td align="center"><strong>One connected coast</strong><br /><sub>Nine settlements, three dungeons, ports, lakes and roads.</sub></td>
+    <td align="center"><strong>04 · GUILD LIFE</strong><br /><sub>Investigation contracts, merchant work, ranks and reputation.</sub></td>
+    <td align="center"><strong>05 · THE KINGDOM ATLAS</strong><br /><sub>Nine settlements, three dungeons, ports, lakes and roads.</sub></td>
   </tr>
 </table>
 
-<p align="center"><sub>All five images are captured from the current playable build.</sub></p>
+<p align="center"><sub>Every product image above is captured from the current playable build—no concept-art substitution.</sub></p>
 
 ## The game at a glance
 
