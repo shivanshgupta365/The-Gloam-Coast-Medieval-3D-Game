@@ -5,7 +5,7 @@
 The private GitHub repository is the durable source of truth:
 
 ```bash
-git clone https://github.com/shivanshgupta365/The-Gloam-Coast.git
+git clone https://github.com/shivanshgupta365/The-Gloam-Coast-Medieval-3D-Game.git
 cd The-Gloam-Coast
 npm ci
 npm test
@@ -22,7 +22,7 @@ The private GitHub Release `v1.0.0-local-qa` contains:
 - `SHA256SUMS.txt`
 
 Release URL:
-`https://github.com/shivanshgupta365/The-Gloam-Coast/releases/tag/v1.0.0-local-qa`
+`https://github.com/shivanshgupta365/The-Gloam-Coast-Medieval-3D-Game/releases/tag/v1.0.0-local-qa`
 
 Because the repository is private, the owner and explicitly invited GitHub
 collaborators can download it. A private repository cannot provide anonymous

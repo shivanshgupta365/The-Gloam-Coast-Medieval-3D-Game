@@ -8,15 +8,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/shivanshgupta365/The-Gloam-Coast/releases/tag/v1.0.0-local-qa"><img src="https://img.shields.io/badge/macOS-14%2B-11161d?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="macOS 14 or newer" /></a>
-  <a href="https://github.com/shivanshgupta365/The-Gloam-Coast/releases/tag/v1.0.0-local-qa"><img src="https://img.shields.io/badge/Apple_Silicon-arm64-b99355?style=for-the-badge" alt="Apple Silicon arm64" /></a>
+  <a href="https://github.com/shivanshgupta365/The-Gloam-Coast-Medieval-3D-Game/releases/tag/v1.0.0-local-qa"><img src="https://img.shields.io/badge/macOS-14%2B-11161d?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="macOS 14 or newer" /></a>
+  <a href="https://github.com/shivanshgupta365/The-Gloam-Coast-Medieval-3D-Game/releases/tag/v1.0.0-local-qa"><img src="https://img.shields.io/badge/Apple_Silicon-arm64-b99355?style=for-the-badge" alt="Apple Silicon arm64" /></a>
   <a href="./docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/Three.js-WebGPU_%2F_WebGL_2-05080b?style=for-the-badge&amp;logo=threedotjs&amp;logoColor=white" alt="Three.js WebGPU and WebGL 2" /></a>
   <a href="./src-tauri"><img src="https://img.shields.io/badge/Tauri-2-477b87?style=for-the-badge&amp;logo=tauri&amp;logoColor=white" alt="Tauri 2" /></a>
   <a href="./docs/QUALITY_REPORT.md"><img src="https://img.shields.io/badge/Automated_checks-61_passing-657a52?style=for-the-badge" alt="61 automated checks passing" /></a>
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/shivanshgupta365/The-Gloam-Coast/releases/tag/v1.0.0-local-qa">Download the private macOS QA build</a></strong>
+  <strong><a href="https://github.com/shivanshgupta365/The-Gloam-Coast-Medieval-3D-Game/releases/tag/v1.0.0-local-qa">Download the private macOS QA build</a></strong>
   &nbsp;·&nbsp; <a href="./docs/ARCHITECTURE.md">Explore the architecture</a>
   &nbsp;·&nbsp; <a href="./docs/CREATIVE_DIRECTION.md">Read the creative direction</a>
 </p>
@@ -106,7 +106,7 @@ flowchart LR
 ## Download for macOS
 
 Repository members can download
-[`The-Gloam-Coast-1.0.0-aarch64-local-unsigned.dmg`](https://github.com/shivanshgupta365/The-Gloam-Coast/releases/tag/v1.0.0-local-qa)
+[`The-Gloam-Coast-1.0.0-aarch64-local-unsigned.dmg`](https://github.com/shivanshgupta365/The-Gloam-Coast-Medieval-3D-Game/releases/tag/v1.0.0-local-qa)
 from the private `v1.0.0-local-qa` release.
 
 | Requirement | Value |
