@@ -68,7 +68,12 @@ export class CharacterMotor implements CharacterMotorContract {
     }
 
     const speed = this.dodgeRemaining > 0 ? 13.5 : intent.sprint ? 8.4 : 5.6;
-    const acceleration = this.grounded ? 18 : 6;
+    const hasMovementIntent = length > 1e-5;
+    const acceleration = this.grounded
+      ? hasMovementIntent
+        ? 15
+        : 21
+      : 5.5;
     const blend = 1 - Math.exp(-acceleration * dt);
     this.velocity.x += (directionX * speed - this.velocity.x) * blend;
     this.velocity.z += (directionZ * speed - this.velocity.z) * blend;
@@ -86,10 +91,10 @@ export class CharacterMotor implements CharacterMotorContract {
       z: this.position.z + resolved.movement.z,
     };
     this.grounded = resolved.grounded;
-    if (this.grounded && this.velocity.y < 0) this.velocity.y = -0.5;
+    if (this.grounded && this.velocity.y < 0) this.velocity.y = -0.35;
     if (resolved.hitWall) {
-      this.velocity.x *= 0.25;
-      this.velocity.z *= 0.25;
+      this.velocity.x *= 0.55;
+      this.velocity.z *= 0.55;
     }
     return {
       position: { ...this.position },

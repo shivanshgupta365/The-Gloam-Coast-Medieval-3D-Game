@@ -1,8 +1,11 @@
 import { forwardFromYaw, yawFromHeading } from "./character-motor";
 import type {
   ActorState,
+  ActorScheduleActivity,
+  ActorScheduleProfile,
   AnimalState,
   CharacterStepResult,
+  ContextualFocus,
   EnemyRole,
   EnemyState,
   GamePhase,
@@ -10,18 +13,23 @@ import type {
   QuestState,
   RegionId,
   SavedGameV2,
+  SavedGameV3,
+  PlayerProgression,
   TravelMode,
   Vec3State,
   VehicleState,
 } from "./types";
 import {
   ANIMAL_SPAWNS,
+  createDefaultProgression,
   DISCOVERIES,
   DUNGEONS,
+  GUILD_MISSIONS,
   MAIN_QUEST,
   NAMED_NPCS,
   ROADS,
   SETTLEMENTS,
+  VENDORS,
   WORLD_BOUNDS,
 } from "./world-data";
 
@@ -36,6 +44,19 @@ const RETURN_POSITIONS: Record<Exclude<RegionId, "gloam-coast">, Vec3State> = {
   "drowned-abbey": { x: -735, y: 2, z: -416 },
   "blackthorn-plague-vault": { x: 720, y: 16, z: -555 },
 };
+
+const ACTOR_HOMES = new Map(
+  NAMED_NPCS.map((actor) => [
+    actor.id,
+    {
+      x: actor.position.x,
+      z: actor.position.z,
+      phase: [...actor.id].reduce((sum, character) => sum + character.charCodeAt(0), 0) * 0.173,
+      roamingRadius: actor.roamingRadius ?? 13,
+      scheduleProfile: actor.scheduleProfile ?? "civic",
+    },
+  ]),
+);
 
 export interface TravelTransitionContext {
   nearHorse: boolean;
@@ -119,6 +140,125 @@ function makeQuestState(): QuestState {
   };
 }
 
+export function createInitialProgression(): PlayerProgression {
+  return createDefaultProgression();
+}
+
+function addInventoryItem(
+  inventory: PlayerProgression["inventory"],
+  itemId: string,
+  quantity: number,
+) {
+  const existing = inventory.find((entry) => entry.itemId === itemId);
+  if (existing) existing.quantity += quantity;
+  else inventory.push({ itemId, quantity });
+}
+
+function removeInventoryItem(
+  inventory: PlayerProgression["inventory"],
+  itemId: string,
+  quantity: number,
+) {
+  const existing = inventory.find((entry) => entry.itemId === itemId);
+  if (!existing || existing.quantity < quantity) return false;
+  existing.quantity -= quantity;
+  if (existing.quantity === 0) {
+    inventory.splice(inventory.indexOf(existing), 1);
+  }
+  return true;
+}
+
+export interface MissionCompletionResult {
+  progression: PlayerProgression;
+  rewardCurrency: number;
+  objectiveCompleted: boolean;
+  missionCompleted: boolean;
+}
+
+export function completeMissionObjective(
+  source: PlayerProgression,
+  missionId: string,
+  objectiveId: string,
+): MissionCompletionResult {
+  const progression = structuredClone(source);
+  const definition = GUILD_MISSIONS.find((mission) => mission.id === missionId);
+  const state = progression.missions[missionId];
+  if (!definition || !state || state.status !== "active") {
+    return {
+      progression,
+      rewardCurrency: 0,
+      objectiveCompleted: false,
+      missionCompleted: state?.status === "completed",
+    };
+  }
+  const nextObjective = definition.objectives.find(
+    (objective) => !state.completedObjectives.includes(objective.id),
+  );
+  if (!nextObjective || nextObjective.id !== objectiveId) {
+    return {
+      progression,
+      rewardCurrency: 0,
+      objectiveCompleted: false,
+      missionCompleted: false,
+    };
+  }
+
+  state.completedObjectives.push(objectiveId);
+  if (objectiveId === "collect-salt-tally") {
+    addInventoryItem(progression.inventory, "sealed-salt-tally", 1);
+  }
+
+  const missionCompleted = definition.objectives.every((objective) =>
+    state.completedObjectives.includes(objective.id),
+  );
+  let rewardCurrency = 0;
+  if (missionCompleted && !state.rewarded) {
+    if (
+      missionId === "salt-ledger-delivery" &&
+      !removeInventoryItem(progression.inventory, "sealed-salt-tally", 1)
+    ) {
+      state.completedObjectives = state.completedObjectives.filter(
+        (id) => id !== objectiveId,
+      );
+      return {
+        progression,
+        rewardCurrency: 0,
+        objectiveCompleted: false,
+        missionCompleted: false,
+      };
+    }
+    state.status = "completed";
+    state.rewarded = true;
+    rewardCurrency = definition.reward.currency;
+    progression.currency += rewardCurrency;
+    const guild = progression.guilds[definition.guildId];
+    guild.reputation += definition.reward.reputation;
+    if (!guild.completedMissions.includes(missionId)) {
+      guild.completedMissions.push(missionId);
+    }
+    for (const item of definition.reward.items) {
+      addInventoryItem(progression.inventory, item.itemId, item.quantity);
+    }
+    for (const candidate of GUILD_MISSIONS) {
+      const candidateState = progression.missions[candidate.id];
+      if (
+        candidateState?.status === "locked" &&
+        candidate.prerequisites.every(
+          (id) => progression.missions[id]?.status === "completed",
+        )
+      ) {
+        candidateState.status = "active";
+      }
+    }
+  }
+  return {
+    progression,
+    rewardCurrency,
+    objectiveCompleted: true,
+    missionCompleted,
+  };
+}
+
 function makeActors(): ActorState[] {
   return NAMED_NPCS.map((entry, index) => ({
     id: entry.id,
@@ -194,8 +334,11 @@ export function createInitialState(): GameState {
     elapsed: 0,
     objective: MAIN_QUEST[0].objectives[0].label,
     prompt: "WASD move · E interact · follow the bell tower",
+    contextPrompt: "",
     dialogue: "",
+    interactionFocus: null,
     quest: makeQuestState(),
+    progression: createInitialProgression(),
     discoveries: [],
     actors: makeActors(),
     animals: makeAnimals(),
@@ -273,8 +416,58 @@ function copyPosition(position: Vec3State) {
   return { x: position.x, y: position.y, z: position.z };
 }
 
+function shortestAngleDifference(from: number, to: number) {
+  let difference = ((to - from + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (difference < -Math.PI) difference += Math.PI * 2;
+  return difference;
+}
+
+function moveTowards(current: number, target: number, maximumDelta: number) {
+  if (current < target) return Math.min(target, current + maximumDelta);
+  return Math.max(target, current - maximumDelta);
+}
+
+function scheduledActivity(
+  profile: ActorScheduleProfile,
+  hour: number,
+  weather: GameState["weather"],
+): ActorScheduleActivity {
+  if (hour < 6 || hour >= 22) return "rest";
+  if ((weather === "rain" || weather === "storm") && profile !== "watch") {
+    return "shelter";
+  }
+  if (hour < 7.5) return profile === "devotional" ? "worship" : "travel";
+  if (hour < 11.5) return profile === "market" ? "market" : "work";
+  if (hour < 13) return "meal";
+  if (hour < 17.5) {
+    return profile === "devotional"
+      ? "worship"
+      : profile === "market"
+        ? "market"
+        : "work";
+  }
+  if (hour < 20) {
+    return profile === "devotional" ? "worship" : "tavern";
+  }
+  return "travel";
+}
+
 export class GameSimulation {
   state = createInitialState();
+  private attackLineOfSight:
+    | ((origin: Vec3State, target: Vec3State) => boolean)
+    | null = null;
+  private enemyMovementResolver:
+    | ((
+        region: RegionId,
+        position: Vec3State,
+        desired: Vec3State,
+      ) => {
+        movement: Vec3State;
+        grounded: boolean;
+        hitWall: boolean;
+      })
+    | null = null;
   private attackCooldown = 0;
   private pendingAttack = -1;
   private pendingHeavy = false;
@@ -295,6 +488,28 @@ export class GameSimulation {
     this.state.phase = phase;
   }
 
+  setAttackLineOfSight(
+    callback: ((origin: Vec3State, target: Vec3State) => boolean) | null,
+  ) {
+    this.attackLineOfSight = callback;
+  }
+
+  setEnemyMovementResolver(
+    callback:
+      | ((
+          region: RegionId,
+          position: Vec3State,
+          desired: Vec3State,
+        ) => {
+          movement: Vec3State;
+          grounded: boolean;
+          hitWall: boolean;
+        })
+      | null,
+  ) {
+    this.enemyMovementResolver = callback;
+  }
+
   resetCampaign() {
     this.state = createInitialState();
     this.state.phase = "playing";
@@ -302,7 +517,7 @@ export class GameSimulation {
     this.refreshObjective();
   }
 
-  restore(save: SavedGameV2) {
+  restore(save: SavedGameV2 | SavedGameV3) {
     const fresh = createInitialState();
     fresh.phase = "playing";
     fresh.region = save.region;
@@ -310,6 +525,10 @@ export class GameSimulation {
     fresh.playerYaw = save.playerYaw;
     fresh.checkpoint = structuredClone(save.checkpoint);
     fresh.quest = structuredClone(save.quest);
+    fresh.progression =
+      save.version === 3
+        ? structuredClone(save.progression)
+        : createInitialProgression();
     fresh.discoveries = [...save.discoveries];
     fresh.vehicles = structuredClone(save.vehicles).map((vehicle) => ({
       ...vehicle,
@@ -321,10 +540,31 @@ export class GameSimulation {
     fresh.score = save.score;
     fresh.elapsed = save.elapsed;
     fresh.travelMode = "foot";
-    fresh.enemies = regionEnemies(save.region);
+    const campaignCompleted =
+      fresh.quest.stageIndex >= MAIN_QUEST.length ||
+      MAIN_QUEST.every((quest) =>
+        fresh.quest.completedQuests.includes(quest.id),
+      );
+    fresh.enemies = campaignCompleted ? [] : regionEnemies(save.region);
+    if (
+      campaignCompleted &&
+      !fresh.quest.rewardedKeys.includes("campaign:complete")
+    ) {
+      // Completed saves from before the reward key was introduced already
+      // include the finale score, so migrate the idempotency marker only.
+      fresh.quest.rewardedKeys.push("campaign:complete");
+    }
     this.state = fresh;
     this.resetTransientState();
-    this.refreshObjective();
+    if (campaignCompleted) {
+      this.state.phase = "results";
+      this.state.objective = "The Gloam Coast endures";
+      this.state.prompt =
+        "Campaign complete · restart to investigate again";
+      this.state.cinematicLabel = "The inheritance is broken";
+    } else {
+      this.refreshObjective();
+    }
   }
 
   resetToCheckpoint() {
@@ -351,6 +591,7 @@ export class GameSimulation {
     this.dialogueTimer = 0;
     this.completionTimer = 0;
     this.state.dialogue = "";
+    this.state.interactionFocus = null;
     this.state.bossHealth = 0;
     this.state.bossMaxHealth = 0;
     this.state.bossName = "";
@@ -387,6 +628,7 @@ export class GameSimulation {
     this.updateEnemies(dt);
     this.updateDiscoveries();
     this.updateLocation();
+    this.updateContextPrompt();
 
     if (this.completionTimer > 0) {
       this.completionTimer -= dt;
@@ -416,7 +658,15 @@ export class GameSimulation {
     this.state.playerYaw = yawFromHeading(dx, dz, this.state.playerYaw);
   }
 
-  rotatePlayer(yaw: number) {
+  rotatePlayer(yaw: number, delta = 1 / 60) {
+    if (!Number.isFinite(yaw)) return;
+    const dt = Math.min(0.05, Math.max(0, delta));
+    const turnBlend = 1 - Math.exp(-14 * dt);
+    this.state.playerYaw +=
+      shortestAngleDifference(this.state.playerYaw, yaw) * turnBlend;
+  }
+
+  facePlayer(yaw: number) {
     if (Number.isFinite(yaw)) this.state.playerYaw = yaw;
   }
 
@@ -425,7 +675,13 @@ export class GameSimulation {
   }
 
   notifyDodge() {
-    if (this.state.stamina < 18 || this.state.travelMode !== "foot") return false;
+    if (
+      this.state.stamina < 18 ||
+      this.state.travelMode !== "foot" ||
+      !this.state.grounded
+    ) {
+      return false;
+    }
     this.state.stamina -= 18;
     this.dodgeInvulnerability = 0.36;
     return true;
@@ -450,6 +706,26 @@ export class GameSimulation {
     return this.requestAttack(heavy);
   }
 
+  purchaseFromVendor(vendorId: string, itemId: string) {
+    const vendor = VENDORS.find((entry) => entry.id === vendorId);
+    const definition = vendor?.stock.find((entry) => entry.itemId === itemId);
+    const stock = this.state.progression.vendorStock[vendorId]?.find(
+      (entry) => entry.itemId === itemId,
+    );
+    if (!vendor || !definition || !stock || stock.quantity <= 0) {
+      return { purchased: false, reason: "out-of-stock" as const };
+    }
+    const price = Math.max(1, Math.round(definition.price * vendor.priceModifier));
+    if (this.state.progression.currency < price) {
+      return { purchased: false, reason: "insufficient-currency" as const };
+    }
+    this.state.progression.currency -= price;
+    stock.quantity -= 1;
+    addInventoryItem(this.state.progression.inventory, itemId, 1);
+    this.state.prompt = `${vendor.name} · purchased for ${price} crowns`;
+    return { purchased: true, price };
+  }
+
   private resolveAttack(heavy: boolean) {
     const forward = forwardFromYaw(this.state.playerYaw);
     const range = heavy ? 4.1 : 3.25;
@@ -464,6 +740,12 @@ export class GameSimulation {
       if (distance > range || distance < 1e-5) continue;
       const facing = (forward.x * dx + forward.z * dz) / distance;
       if (facing < arcCosine) continue;
+      if (
+        this.attackLineOfSight &&
+        !this.attackLineOfSight(this.state.player, enemyState.position)
+      ) {
+        continue;
+      }
       const roleArmor = enemyState.role === "armored-warden" ? 0.72 : 1;
       enemyState.health = Math.max(0, enemyState.health - damage * roleArmor);
       enemyState.stagger = heavy ? 0.7 : 0.35;
@@ -537,7 +819,31 @@ export class GameSimulation {
       }
     }
 
-    if (this.toggleNearestVehicle()) return;
+    const missionFocus = this.nearestMissionObjective();
+    if (missionFocus) {
+      const result = completeMissionObjective(
+        this.state.progression,
+        missionFocus.missionId,
+        missionFocus.objective.id,
+      );
+      if (result.objectiveCompleted) {
+        this.state.progression = result.progression;
+        this.state.score += result.rewardCurrency;
+        const actor = NAMED_NPCS.find(
+          (entry) => entry.id === missionFocus.objective.targetId,
+        );
+        if (actor) this.speak(actor.id);
+        const definition = GUILD_MISSIONS.find(
+          (entry) => entry.id === missionFocus.missionId,
+        );
+        this.state.prompt = result.missionCompleted
+          ? `${definition?.title ?? "Guild contract"} complete · ${result.rewardCurrency} crowns`
+          : `${definition?.title ?? "Guild contract"} advanced`;
+        this.updateContextPrompt();
+        return;
+      }
+    }
+
     const nearestActor = this.state.actors
       .filter((actor) => actor.active)
       .map((actor) => ({ actor, distance: this.distanceTo(actor.position) }))
@@ -570,7 +876,11 @@ export class GameSimulation {
       this.setCheckpointForProgress();
     }
     if (result.campaignCompleted) {
-      this.state.score += 3000;
+      const rewardKey = "campaign:complete";
+      if (!this.state.quest.rewardedKeys.includes(rewardKey)) {
+        this.state.quest.rewardedKeys.push(rewardKey);
+        this.state.score += 3000;
+      }
       this.completionTimer = 4.5;
       this.state.cinematicLabel = "The inheritance is broken";
     }
@@ -585,6 +895,24 @@ export class GameSimulation {
       position: copyPosition(this.state.player),
       yaw: this.state.playerYaw,
     };
+  }
+
+  private nearestMissionObjective() {
+    return GUILD_MISSIONS.flatMap((mission) => {
+      const state = this.state.progression.missions[mission.id];
+      if (!state || state.status !== "active") return [];
+      const objective = mission.objectives.find(
+        (entry) => !state.completedObjectives.includes(entry.id),
+      );
+      if (!objective || objective.region !== this.state.region) return [];
+      return [{
+        missionId: mission.id,
+        objective,
+        distance: this.distanceTo(objective.position),
+      }];
+    })
+      .filter((entry) => entry.distance <= entry.objective.radius)
+      .sort((a, b) => a.distance - b.distance)[0];
   }
 
   private currentObjective() {
@@ -661,10 +989,13 @@ export class GameSimulation {
       coastalWater: nearest.vehicle.mode !== "boat" || nearest.vehicle.position.z >= 500,
     });
     if (next === "foot") return false;
+    for (const vehicle of this.state.vehicles) vehicle.mounted = false;
     this.state.travelMode = next;
     nearest.vehicle.mounted = true;
+    nearest.vehicle.velocity = { x: 0, y: 0, z: 0 };
     this.state.player = copyPosition(nearest.vehicle.position);
     this.state.playerYaw = nearest.vehicle.yaw;
+    this.state.playerVelocity = { x: 0, y: 0, z: 0 };
     this.state.prompt =
       next === "horse"
         ? "Mounted Ember · Shift gallop · F dismount"
@@ -679,8 +1010,10 @@ export class GameSimulation {
       active.position = copyPosition(this.state.player);
       active.position.x += Math.cos(this.state.playerYaw) * 2.2;
       active.position.z -= Math.sin(this.state.playerYaw) * 2.2;
+      active.velocity = { x: 0, y: 0, z: 0 };
     }
     this.state.travelMode = "foot";
+    this.state.playerVelocity = { x: 0, y: 0, z: 0 };
   }
 
   moveVehicle(
@@ -699,37 +1032,57 @@ export class GameSimulation {
       this.state.travelMode = "foot";
       return;
     }
+    const dt = Math.min(0.05, Math.max(0, delta));
     const inputLength = Math.hypot(dx, dz);
-    const effectiveBoost = boost && this.state.stamina > 0.01;
+    const currentSpeed = Math.hypot(active.velocity.x, active.velocity.z);
+    const effectiveBoost =
+      boost && inputLength > 0.01 && this.state.stamina > 0.01;
     if (inputLength > 0.01) {
       const targetYaw = yawFromHeading(dx, dz, active.yaw);
-      let difference = ((targetYaw - active.yaw + Math.PI) % (Math.PI * 2)) - Math.PI;
-      if (difference < -Math.PI) difference += Math.PI * 2;
-      active.yaw += difference * Math.min(1, delta * (active.mode === "boat" ? 1.5 : 3.8));
+      const turnResponse =
+        active.mode === "boat"
+          ? 1.35
+          : currentSpeed < 4
+            ? 3.4
+            : currentSpeed < 10
+              ? 2.35
+              : 1.45;
+      active.yaw +=
+        shortestAngleDifference(active.yaw, targetYaw) *
+        (1 - Math.exp(-turnResponse * dt));
     }
     const forward = forwardFromYaw(active.yaw);
     const desiredSpeed =
       active.mode === "horse"
-        ? effectiveBoost
-          ? 17
-          : inputLength > 0
-            ? 9
-            : 0
+        ? inputLength > 0
+          ? effectiveBoost
+            ? 16.5
+            : 8.8
+          : 0
         : inputLength > 0
           ? 6 + (effectiveBoost ? 7 : 0)
           : 0;
     active.sailPower +=
       ((effectiveBoost && active.mode === "boat" ? 1 : active.mode === "boat" ? 0.45 : 0) -
         active.sailPower) *
-      Math.min(1, delta * 1.6);
-    const currentSpeed = Math.hypot(active.velocity.x, active.velocity.z);
-    const speed = currentSpeed + (desiredSpeed - currentSpeed) * Math.min(1, delta * 2.4);
+      Math.min(1, dt * 1.6);
+    const acceleration =
+      desiredSpeed > currentSpeed
+        ? active.mode === "horse"
+          ? effectiveBoost
+            ? 6.8
+            : 5.2
+          : 3.2
+        : active.mode === "horse"
+          ? 7.5
+          : 2.6;
+    const speed = moveTowards(currentSpeed, desiredSpeed, acceleration * dt);
     active.velocity.x = forward.x * speed;
     active.velocity.z = forward.z * speed;
     const desiredMovement = {
-      x: active.velocity.x * delta,
+      x: active.velocity.x * dt,
       y: 0,
-      z: active.velocity.z * delta,
+      z: active.velocity.z * dt,
     };
     const resolved = resolveMovement?.(active.position, desiredMovement);
     active.position.x += resolved?.movement.x ?? desiredMovement.x;
@@ -759,10 +1112,10 @@ export class GameSimulation {
     this.state.playerYaw = active.yaw;
     this.state.playerVelocity = copyPosition(active.velocity);
     this.state.stamina = effectiveBoost
-      ? Math.max(0, this.state.stamina - delta * (active.mode === "horse" ? 9 : 4))
+      ? Math.max(0, this.state.stamina - dt * (active.mode === "horse" ? 9 : 4))
       : boost
         ? this.state.stamina
-        : Math.min(100, this.state.stamina + delta * 12);
+        : Math.min(100, this.state.stamina + dt * 12);
   }
 
   private updateEnemies(delta: number) {
@@ -790,9 +1143,26 @@ export class GameSimulation {
               : foe.role === "hollow-prior"
                 ? 2.35
                 : 1.9;
-        foe.position.x += (dx / Math.max(0.001, distance)) * speed * delta;
-        foe.position.z += (dz / Math.max(0.001, distance)) * speed * delta;
+        const desired = {
+          x: (dx / Math.max(0.001, distance)) * speed * delta,
+          y: 0,
+          z: (dz / Math.max(0.001, distance)) * speed * delta,
+        };
+        const resolved = this.enemyMovementResolver?.(
+          foe.region,
+          foe.position,
+          desired,
+        );
+        foe.position.x += resolved?.movement.x ?? desired.x;
+        foe.position.y += resolved?.movement.y ?? desired.y;
+        foe.position.z += resolved?.movement.z ?? desired.z;
       } else if (distance <= 2.6 && foe.attackCooldown <= 0) {
+        if (
+          this.attackLineOfSight &&
+          !this.attackLineOfSight(foe.position, this.state.player)
+        ) {
+          continue;
+        }
         foe.attackCooldown = foe.role === "hollow-prior" ? 1.2 : 1.55;
         if (this.dodgeInvulnerability > 0) {
           this.state.prompt = "Dodge cleared the blow";
@@ -824,18 +1194,198 @@ export class GameSimulation {
       const distance = this.distanceTo(actor.position);
       actor.active = this.state.region === "gloam-coast" && distance < 260;
       if (!actor.active || actor.navigationState === "speaking") continue;
-      actor.schedule = hour < 6 || hour > 21 ? "rest" : hour < 9 ? "travel" : "work";
-      if (actor.schedule === "travel") {
-        const headingX = Math.sin(this.state.elapsed * 0.08 + actor.yaw);
-        const headingZ = Math.cos(this.state.elapsed * 0.08 + actor.yaw);
-        actor.position.x += headingX * delta * 0.35;
-        actor.position.z += headingZ * delta * 0.35;
+      const home = ACTOR_HOMES.get(actor.id);
+      if (!home) continue;
+      actor.schedule = scheduledActivity(
+        home.scheduleProfile,
+        hour,
+        this.state.weather,
+      );
+      const scheduleOffset: Record<ActorScheduleActivity, number> = {
+        rest: 0,
+        shelter: 2,
+        meal: 4,
+        worship: 6,
+        market: 9,
+        tavern: 8,
+        work: Math.min(home.roamingRadius, 12),
+        travel: home.roamingRadius,
+      };
+      const radius = scheduleOffset[actor.schedule];
+      const moving =
+        radius > 0 ||
+        Math.hypot(actor.position.x - home.x, actor.position.z - home.z) > 0.35;
+      if (moving) {
+        const orbit =
+          actor.schedule === "travel" || actor.schedule === "work"
+            ? this.state.elapsed * 0.035 + home.phase
+            : home.phase + scheduleOffset[actor.schedule] * 0.23;
+        const targetX = home.x + Math.cos(orbit) * radius;
+        const targetZ = home.z + Math.sin(orbit * 0.91) * radius;
+        const headingX = targetX - actor.position.x;
+        const headingZ = targetZ - actor.position.z;
+        const distanceToTarget = Math.max(0.001, Math.hypot(headingX, headingZ));
+        const scheduleSpeed =
+          actor.schedule === "travel"
+            ? 1.05
+            : actor.schedule === "shelter"
+              ? 1.35
+              : actor.schedule === "rest"
+                ? 0.7
+                : 0.62;
+        const step = Math.min(distanceToTarget, delta * scheduleSpeed);
+        actor.position.x += (headingX / distanceToTarget) * step;
+        actor.position.z += (headingZ / distanceToTarget) * step;
         actor.yaw = yawFromHeading(headingX, headingZ, actor.yaw);
-        actor.navigationState = "walking";
+        actor.navigationState = distanceToTarget > 0.08 ? "walking" : "idle";
       } else {
         actor.navigationState = "idle";
       }
     }
+  }
+
+  private updateContextPrompt() {
+    this.state.contextPrompt = "";
+    this.state.interactionFocus = null;
+    if (this.state.phase !== "playing") return;
+    if (this.state.travelMode !== "foot") {
+      const vehicle = this.state.vehicles.find((entry) => entry.mounted);
+      this.setInteractionFocus({
+        kind: "vehicle",
+        id: vehicle?.id ?? this.state.travelMode,
+        action: "vehicle",
+        label:
+          this.state.travelMode === "horse" ? "Dismount Ember" : "Leave the helm",
+        distance: 0,
+      });
+      return;
+    }
+    if (
+      this.state.region !== "gloam-coast" &&
+      Math.hypot(this.state.player.x, this.state.player.z - 8) < 9
+    ) {
+      this.setInteractionFocus({
+        kind: "interior",
+        id: this.state.region,
+        action: "interact",
+        label: "Return to the coast",
+        distance: Math.hypot(this.state.player.x, this.state.player.z - 8),
+      });
+      return;
+    }
+    const objective = this.currentObjective();
+    if (
+      objective &&
+      objective.region === this.state.region &&
+      this.distanceTo(objective.position) <= Math.max(objective.radius * 1.45, 9)
+    ) {
+      this.setInteractionFocus({
+        kind: "objective",
+        id: objective.id,
+        action: "interact",
+        label: objective.label,
+        distance: this.distanceTo(objective.position),
+      });
+      return;
+    }
+    if (
+      objective &&
+      this.state.region === "gloam-coast" &&
+      objective.region !== "gloam-coast"
+    ) {
+      const dungeon = DUNGEONS.find((entry) => entry.region === objective.region);
+      if (dungeon && this.distanceTo(dungeon.position) <= 15) {
+        this.setInteractionFocus({
+          kind: "interior",
+          id: dungeon.id,
+          action: "interact",
+          label: `Enter ${dungeon.name}`,
+          distance: this.distanceTo(dungeon.position),
+        });
+        return;
+      }
+    }
+    const mission = GUILD_MISSIONS.flatMap((definition) => {
+      const missionState = this.state.progression.missions[definition.id];
+      if (!missionState || missionState.status !== "active") return [];
+      const missionObjective = definition.objectives.find(
+        (entry) => !missionState.completedObjectives.includes(entry.id),
+      );
+      if (!missionObjective || missionObjective.region !== this.state.region) {
+        return [];
+      }
+      return [{
+        definition,
+        objective: missionObjective,
+        distance: this.distanceTo(missionObjective.position),
+      }];
+    })
+      .filter(
+        (entry) =>
+          entry.distance <= Math.max(entry.objective.radius * 1.45, 9),
+      )
+      .sort((a, b) => a.distance - b.distance)[0];
+    if (mission) {
+      this.setInteractionFocus({
+        kind: "mission",
+        id: mission.objective.id,
+        action: "interact",
+        label: mission.objective.label,
+        distance: mission.distance,
+      });
+      return;
+    }
+    let nearestActor: ActorState | null = null;
+    let nearestActorDistance = 9;
+    for (const actor of this.state.actors) {
+      if (!actor.active) continue;
+      const distance = this.distanceTo(actor.position);
+      if (distance < nearestActorDistance) {
+        nearestActor = actor;
+        nearestActorDistance = distance;
+      }
+    }
+    if (nearestActor) {
+      const vendor = VENDORS.find((entry) => entry.actorId === nearestActor?.id);
+      this.setInteractionFocus({
+        kind: vendor ? "vendor" : "actor",
+        id: vendor?.id ?? nearestActor.id,
+        action: "interact",
+        label: `${vendor ? "Talk / Trade with" : "Talk to"} ${nearestActor.name}`,
+        distance: nearestActorDistance,
+      });
+      return;
+    }
+    let nearestVehicle: VehicleState | null = null;
+    let nearestVehicleDistance = Number.POSITIVE_INFINITY;
+    for (const vehicle of this.state.vehicles) {
+      const distance = this.distanceTo(vehicle.position);
+      const range = vehicle.mode === "boat" ? 12 : 7;
+      if (distance <= range && distance < nearestVehicleDistance) {
+        nearestVehicle = vehicle;
+        nearestVehicleDistance = distance;
+      }
+    }
+    if (nearestVehicle) {
+      this.setInteractionFocus({
+        kind: "vehicle",
+        id: nearestVehicle.id,
+        action: "vehicle",
+        label: nearestVehicle.mode === "horse" ? "Ride Ember" : "Take the helm",
+        distance: nearestVehicleDistance,
+      });
+    }
+  }
+
+  private setInteractionFocus(focus: ContextualFocus) {
+    this.state.interactionFocus = focus;
+    this.state.contextPrompt = `${focus.action === "vehicle" ? "F" : "E"} · ${focus.label}`;
+  }
+
+  getInteractionFocus() {
+    return this.state.interactionFocus
+      ? structuredClone(this.state.interactionFocus)
+      : null;
   }
 
   private updateAnimals(delta: number) {
@@ -916,6 +1466,12 @@ export class GameSimulation {
   }
 
   setActiveCells(ids: string[]) {
+    if (
+      ids.length === this.state.activeCells.length &&
+      ids.every((id, index) => id === this.state.activeCells[index])
+    ) {
+      return;
+    }
     this.state.activeCells = [...ids];
   }
 

@@ -15,10 +15,10 @@ const KEY_MAP: Record<string, InputAction> = {
   ControlLeft: "dodge",
   ControlRight: "dodge",
   KeyJ: "attack",
+  KeyK: "heavyAttack",
   KeyQ: "block",
   KeyE: "interact",
   KeyF: "vehicle",
-  KeyR: "reset",
   KeyP: "photo",
   Escape: "pause",
 };
@@ -27,13 +27,26 @@ const EDGE_ACTIONS = new Set<InputAction>([
   "jump",
   "dodge",
   "attack",
-  "block",
+  "heavyAttack",
   "interact",
   "vehicle",
   "pause",
   "reset",
   "photo",
 ]);
+
+function isEditableControl(target: EventTarget | null) {
+  if (!target || typeof target !== "object") return false;
+  const element = target as {
+    tagName?: unknown;
+    isContentEditable?: unknown;
+  };
+  if (element.isContentEditable === true) return true;
+  if (typeof element.tagName !== "string") return false;
+  return ["INPUT", "SELECT", "TEXTAREA", "BUTTON"].includes(
+    element.tagName.toUpperCase(),
+  );
+}
 
 export class InputController {
   private held = new Set<InputAction>();
@@ -83,6 +96,7 @@ export class InputController {
   }
 
   private onKeyDown = (event: KeyboardEvent) => {
+    if (isEditableControl(event.target)) return;
     const action = KEY_MAP[event.code];
     if (!action) return;
     if (

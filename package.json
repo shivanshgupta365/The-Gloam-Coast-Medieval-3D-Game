@@ -1,6 +1,6 @@
 {
-  "name": "dreamer-the-gloam-coast",
-  "version": "0.1.0",
+  "name": "the-gloam-coast",
+  "version": "1.0.0",
   "private": true,
   "engines": {
     "node": ">=22.13.0"
@@ -9,13 +9,23 @@
     "dev": "WRANGLER_LOG_PATH=.wrangler/wrangler.log vinext dev",
     "build": "WRANGLER_LOG_PATH=.wrangler/wrangler.log vinext build",
     "start": "WRANGLER_LOG_PATH=.wrangler/wrangler.log vinext start",
-    "test": "npm run build && npm run test:unit && npm run test:render",
+    "test": "npm run build && npm run test:unit && npm run test:render && npm run test:desktop",
     "test:unit": "node --import tsx --test tests/game-logic.test.ts",
     "test:render": "node --test tests/rendered-html.test.mjs",
-    "lint": "eslint . --ignore-pattern dist --ignore-pattern .next"
+    "test:desktop": "npm run desktop:web:build && node --test tests/desktop-packaging.test.mjs",
+    "lint": "eslint . --ignore-pattern dist --ignore-pattern dist-desktop --ignore-pattern .next --ignore-pattern src-tauri/target --ignore-pattern src-tauri/gen",
+    "desktop:web:dev": "vite --config desktop/vite.config.ts --host 127.0.0.1 --port 1420 --strictPort",
+    "desktop:web:build": "vite build --config desktop/vite.config.ts",
+    "desktop:dev": "tauri dev",
+    "desktop:build": "tauri build --target aarch64-apple-darwin --bundles app --no-sign --ci",
+    "desktop:package:unsigned": "bash scripts/macos/package_unsigned_dmg.sh",
+    "desktop:release:ready": "bash scripts/macos/check_release_readiness.sh",
+    "desktop:verify:dmg": "bash scripts/macos/verify_dmg.sh",
+    "desktop:checksums": "bash scripts/macos/write_checksums.sh"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.19.3",
+    "@tauri-apps/api": "2.11.1",
     "next": "16.2.12",
     "react": "19.2.8",
     "react-dom": "19.2.8",
@@ -25,6 +35,7 @@
     "@cloudflare/vite-plugin": "1.48.0",
     "@cloudflare/workers-types": "5.20260729.1",
     "@tailwindcss/postcss": "4.2.1",
+    "@tauri-apps/cli": "2.11.4",
     "@types/node": "22.19.19",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",

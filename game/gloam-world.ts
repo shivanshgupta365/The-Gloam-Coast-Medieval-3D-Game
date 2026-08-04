@@ -3,6 +3,10 @@
 import * as THREE from "three/webgpu";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { AssetRegistry } from "./asset-registry";
+import {
+  shadowCasterCellRadiusForPreset,
+  shadowUpdateIntervalForPreset,
+} from "./quality";
 import type {
   EnvironmentSettings,
   GraphicsSettings,
@@ -14,17 +18,31 @@ import {
   DISCOVERIES,
   DUNGEONS,
   INTERIOR_ENVIRONMENTS,
+  LAKES,
   OVERWORLD_ENVIRONMENT,
   ROADS,
   SETTLEMENTS,
   WORLD_BOUNDS,
   WORLD_CELL_SIZE,
+  cellKey,
+  worldToCell,
 } from "./world-data";
 import {
   selectActiveCells,
+  streamingSignature,
   streamingRadiusForPreset,
   WorldStreamer,
 } from "./world-streamer";
+
+type AuthoredLandmarkKind =
+  | "cathedral"
+  | "keep"
+  | "port"
+  | "dungeon"
+  | "village"
+  | "guild"
+  | "market"
+  | "lake";
 
 interface CollisionBox {
   region: RegionId;
@@ -40,6 +58,8 @@ interface CellRuntime {
   acquired: string[];
   collisionBoxes: CollisionBox[];
   collisionMeshes: THREE.Object3D[];
+  centerX: number;
+  centerZ: number;
 }
 
 export interface GloamWorldRuntime {
@@ -53,7 +73,7 @@ export interface GloamWorldRuntime {
     quality: GraphicsSettings,
     dayTime: number,
     raining: boolean,
-  ): WorldCellId[];
+  ): WorldCellId[] | null;
   heightAt(region: RegionId, x: number, z: number): number;
   resolveMovement(
     region: RegionId,
@@ -62,8 +82,19 @@ export interface GloamWorldRuntime {
   ): { movement: Vec3State; grounded: boolean; hitWall: boolean };
   environment(region: RegionId): EnvironmentSettings;
   setReflections(enabled: boolean): void;
+  setShadowQuality(size: number): void;
+  prewarmLandmarkCells(): void;
+  warmDestination(
+    position: Vec3State,
+    quality: GraphicsSettings,
+  ): readonly WorldCellId[];
+  collisionMeshesNear(
+    region: RegionId,
+    position: Vec3State,
+    radius?: number,
+  ): readonly THREE.Object3D[];
   installAuthoredLandmark(
-    kind: "cathedral" | "keep" | "port" | "dungeon",
+    kind: AuthoredLandmarkKind,
     root: THREE.Group,
   ): void;
   dispose(): void;
@@ -156,6 +187,8 @@ function shared<T extends THREE.BufferGeometry | THREE.Material>(asset: T) {
 
 let surfaceDetail: THREE.Texture | null = null;
 const textureCache = new Map<string, THREE.Texture>();
+const worldOwnedMaterials = new Map<string, THREE.Material>();
+let worldRuntimeOwners = 0;
 
 function loadTexture(path: string, repeatX: number, repeatY: number) {
   const key = `${path}:${repeatX}:${repeatY}`;
@@ -168,6 +201,47 @@ function loadTexture(path: string, repeatX: number, repeatY: number) {
   texture.anisotropy = 8;
   textureCache.set(key, texture);
   return texture;
+}
+
+export function ensureGeometryUv(geometry: THREE.BufferGeometry) {
+  const position = geometry.getAttribute("position");
+  const existingUv = geometry.getAttribute("uv");
+  if (!position || position.itemSize < 3 || position.count === 0) return false;
+  if (existingUv?.count === position.count) return false;
+
+  let normal = geometry.getAttribute("normal");
+  if (!normal || normal.count !== position.count) {
+    geometry.computeVertexNormals();
+    normal = geometry.getAttribute("normal");
+  }
+  geometry.computeBoundingBox();
+  const bounds = geometry.boundingBox;
+  if (!bounds || !normal) return false;
+
+  const spanX = Math.max(bounds.max.x - bounds.min.x, Number.EPSILON);
+  const spanY = Math.max(bounds.max.y - bounds.min.y, Number.EPSILON);
+  const spanZ = Math.max(bounds.max.z - bounds.min.z, Number.EPSILON);
+  const uv = new Float32Array(position.count * 2);
+  for (let index = 0; index < position.count; index += 1) {
+    const x = position.getX(index);
+    const y = position.getY(index);
+    const z = position.getZ(index);
+    const nx = Math.abs(normal.getX(index));
+    const ny = Math.abs(normal.getY(index));
+    const nz = Math.abs(normal.getZ(index));
+    if (nx >= ny && nx >= nz) {
+      uv[index * 2] = (z - bounds.min.z) / spanZ;
+      uv[index * 2 + 1] = (y - bounds.min.y) / spanY;
+    } else if (ny >= nx && ny >= nz) {
+      uv[index * 2] = (x - bounds.min.x) / spanX;
+      uv[index * 2 + 1] = (z - bounds.min.z) / spanZ;
+    } else {
+      uv[index * 2] = (x - bounds.min.x) / spanX;
+      uv[index * 2 + 1] = (y - bounds.min.y) / spanY;
+    }
+  }
+  geometry.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+  return true;
 }
 
 function applySurfaceTexture(
@@ -207,6 +281,35 @@ function standard(
     surface.bumpMap = getSurfaceDetail();
     surface.bumpScale = 0.065;
   }
+  return surface;
+}
+
+function cachedStandard(
+  key: string,
+  color: THREE.ColorRepresentation,
+  roughness = 0.8,
+  metalness = 0.04,
+  texture?: {
+    path: string;
+    repeatX: number;
+    repeatY: number;
+    bumpScale?: number;
+  },
+) {
+  const cached = worldOwnedMaterials.get(key);
+  if (cached) return cached;
+  let surface = standard(color, roughness, metalness);
+  if (texture) {
+    surface = applySurfaceTexture(
+      surface,
+      texture.path,
+      texture.repeatX,
+      texture.repeatY,
+      texture.bumpScale,
+    ) as THREE.MeshStandardMaterial;
+  }
+  shared(surface);
+  worldOwnedMaterials.set(key, surface);
   return surface;
 }
 
@@ -270,6 +373,190 @@ function createGradientSky() {
   );
 }
 
+export const WORLD_HLOD_SEGMENTS = { x: 40, z: 30 } as const;
+
+function createWorldTerrainHlod() {
+  const width = WORLD_BOUNDS.maxX - WORLD_BOUNDS.minX;
+  const depth = WORLD_BOUNDS.maxZ - WORLD_BOUNDS.minZ;
+  const centerX = (WORLD_BOUNDS.minX + WORLD_BOUNDS.maxX) / 2;
+  const centerZ = (WORLD_BOUNDS.minZ + WORLD_BOUNDS.maxZ) / 2;
+  const geometry = new THREE.PlaneGeometry(
+    width,
+    depth,
+    WORLD_HLOD_SEGMENTS.x,
+    WORLD_HLOD_SEGMENTS.z,
+  );
+  geometry.rotateX(-Math.PI / 2);
+  const positions = geometry.attributes.position;
+  const colors: number[] = [];
+  const moor = new THREE.Color(0x7d826f);
+  const fen = new THREE.Color(0x657c76);
+  const highland = new THREE.Color(0x93917d);
+  for (let index = 0; index < positions.count; index += 1) {
+    const x = centerX + positions.getX(index);
+    const z = centerZ + positions.getZ(index);
+    const height = gloamTerrainHeight(x, z);
+    positions.setY(index, height - 0.72);
+    const color = z > 430
+      ? moor.clone().lerp(fen, THREE.MathUtils.smoothstep(z, 430, 570))
+      : moor.clone().lerp(highland, THREE.MathUtils.clamp((height + 5) / 35, 0, 1));
+    colors.push(color.r, color.g, color.b);
+  }
+  geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+  geometry.computeVertexNormals();
+  const terrain = new THREE.Mesh(
+    geometry,
+    new THREE.MeshStandardMaterial({
+      color: 0xb9b7a8,
+      vertexColors: true,
+      roughness: 1,
+      metalness: 0,
+    }),
+  );
+  terrain.name = "continuous-world-terrain-hlod";
+  terrain.position.set(centerX, 0, centerZ);
+  terrain.receiveShadow = false;
+  terrain.renderOrder = -2;
+  terrain.frustumCulled = false;
+  return terrain;
+}
+
+export const WORLD_LANDMARK_HLOD_DRAW_CALLS = 4;
+
+function createWorldLandmarkHlod() {
+  const group = new THREE.Group();
+  group.name = "continuous-world-landmark-hlod";
+  group.renderOrder = -1;
+
+  const settlementCount = SETTLEMENTS.length;
+  const towerCount = settlementCount * 3;
+  const towerGeometry = new THREE.BoxGeometry(7, 20, 7);
+  const roofGeometry = new THREE.ConeGeometry(6.2, 8, 4);
+  const towerMaterial = new THREE.MeshStandardMaterial({
+    color: 0x625f5a,
+    roughness: 1,
+    metalness: 0,
+  });
+  const roofMaterial = new THREE.MeshStandardMaterial({
+    color: 0x343b40,
+    roughness: 0.96,
+    metalness: 0.02,
+  });
+  const towers = new THREE.InstancedMesh(
+    towerGeometry,
+    towerMaterial,
+    towerCount,
+  );
+  const roofs = new THREE.InstancedMesh(
+    roofGeometry,
+    roofMaterial,
+    towerCount,
+  );
+  const transform = new THREE.Object3D();
+  const towerMatrices: THREE.Matrix4[] = [];
+  const roofMatrices: THREE.Matrix4[] = [];
+  const instanceOwners: Array<{ x: number; z: number; radius: number }> = [];
+  let towerIndex = 0;
+  for (const [settlementIndex, settlement] of SETTLEMENTS.entries()) {
+    const baseY = gloamTerrainHeight(
+      settlement.position.x,
+      settlement.position.z,
+    );
+    const spread = settlement.kind === "city" ? 24 : 17;
+    const scale = settlement.kind === "city" ? 1 : 0.76;
+    for (let index = 0; index < 3; index += 1) {
+      const angle =
+        (index / 3) * Math.PI * 2 + settlementIndex * 0.73;
+      const x = settlement.position.x + Math.cos(angle) * spread;
+      const z = settlement.position.z + Math.sin(angle) * spread;
+      transform.position.set(x, baseY + 10 * scale, z);
+      transform.rotation.set(0, angle * 0.5, 0);
+      transform.scale.set(scale, scale, scale);
+      transform.updateMatrix();
+      towers.setMatrixAt(towerIndex, transform.matrix);
+      towerMatrices.push(transform.matrix.clone());
+      transform.position.y = baseY + 24 * scale;
+      transform.rotation.y += Math.PI / 4;
+      transform.updateMatrix();
+      roofs.setMatrixAt(towerIndex, transform.matrix);
+      roofMatrices.push(transform.matrix.clone());
+      instanceOwners.push({
+        x: settlement.position.x,
+        z: settlement.position.z,
+        radius: settlement.radius,
+      });
+      towerIndex += 1;
+    }
+  }
+  towers.instanceMatrix.needsUpdate = true;
+  roofs.instanceMatrix.needsUpdate = true;
+  towers.castShadow = false;
+  roofs.castShadow = false;
+  towers.receiveShadow = false;
+  roofs.receiveShadow = false;
+  towers.frustumCulled = false;
+  roofs.frustumCulled = false;
+
+  const dungeonCount = DUNGEONS.length * 2;
+  const dungeonPillars = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(2.1, 2.8, 11, 6),
+    new THREE.MeshStandardMaterial({
+      color: 0x514f4a,
+      roughness: 1,
+      metalness: 0,
+    }),
+    dungeonCount,
+  );
+  const dungeonCaps = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(8.5, 1.8, 3.2),
+    towerMaterial,
+    DUNGEONS.length,
+  );
+  let pillarIndex = 0;
+  for (const dungeon of DUNGEONS) {
+    const baseY = gloamTerrainHeight(dungeon.position.x, dungeon.position.z);
+    for (const side of [-1, 1]) {
+      transform.position.set(
+        dungeon.position.x + side * 4.2,
+        baseY + 5.5,
+        dungeon.position.z,
+      );
+      transform.rotation.set(0, 0, 0);
+      transform.scale.set(1, 1, 1);
+      transform.updateMatrix();
+      dungeonPillars.setMatrixAt(pillarIndex, transform.matrix);
+      pillarIndex += 1;
+    }
+    transform.position.set(
+      dungeon.position.x,
+      baseY + 11,
+      dungeon.position.z,
+    );
+    transform.updateMatrix();
+    dungeonCaps.setMatrixAt(DUNGEONS.indexOf(dungeon), transform.matrix);
+  }
+  dungeonPillars.instanceMatrix.needsUpdate = true;
+  dungeonCaps.instanceMatrix.needsUpdate = true;
+  dungeonPillars.castShadow = false;
+  dungeonCaps.castShadow = false;
+  dungeonPillars.frustumCulled = false;
+  dungeonCaps.frustumCulled = false;
+  const hiddenMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
+  group.userData.updateNearPlayer = (player: Vec3State) => {
+    for (let index = 0; index < instanceOwners.length; index += 1) {
+      const owner = instanceOwners[index];
+      const near =
+        Math.hypot(player.x - owner.x, player.z - owner.z) < owner.radius * 1.9;
+      towers.setMatrixAt(index, near ? hiddenMatrix : towerMatrices[index]);
+      roofs.setMatrixAt(index, near ? hiddenMatrix : roofMatrices[index]);
+    }
+    towers.instanceMatrix.needsUpdate = true;
+    roofs.instanceMatrix.needsUpdate = true;
+  };
+  group.add(towers, roofs, dungeonPillars, dungeonCaps);
+  return group;
+}
+
 function roofGeometry(width: number, height: number, depth: number) {
   const shape = new THREE.Shape();
   shape.moveTo(-width / 2, 0);
@@ -293,12 +580,17 @@ function createHouse(
   roofColor: number,
 ) {
   const group = new THREE.Group();
-  const wallSurface = applySurfaceTexture(
-    standard(wallColor, 0.92),
-    "/textures/gloam/limestone-ashlar.jpg",
-    2,
-    2,
-    0.075,
+  const wallSurface = cachedStandard(
+    `house-wall:${wallColor}`,
+    wallColor,
+    0.92,
+    0.02,
+    {
+      path: "/textures/gloam/limestone-ashlar.jpg",
+      repeatX: 2,
+      repeatY: 2,
+      bumpScale: 0.075,
+    },
   );
   const wall = markCollision(
     new THREE.Mesh(
@@ -309,12 +601,17 @@ function createHouse(
   wall.position.y = height / 2;
   wall.castShadow = true;
   wall.receiveShadow = true;
-  const roofSurface = applySurfaceTexture(
-    standard(roofColor, 0.84, 0.02),
-    "/textures/gloam/wet-slate.jpg",
-    3,
-    3,
-    0.09,
+  const roofSurface = cachedStandard(
+    `house-roof:${roofColor}`,
+    roofColor,
+    0.84,
+    0.02,
+    {
+      path: "/textures/gloam/wet-slate.jpg",
+      repeatX: 3,
+      repeatY: 3,
+      bumpScale: 0.09,
+    },
   );
   const roof = new THREE.Mesh(
     roofGeometry(width + 0.5, Math.min(2.8, height * 0.45), depth + 0.7),
@@ -322,24 +619,95 @@ function createHouse(
   );
   roof.position.y = height;
   roof.castShadow = true;
+  const foundation = new THREE.Mesh(
+    new THREE.BoxGeometry(width + 0.32, 0.42, depth + 0.32),
+    cachedStandard("house-foundation", 0x343536, 0.98, 0.01),
+  );
+  foundation.position.y = 0.21;
+  foundation.receiveShadow = true;
   const door = new THREE.Mesh(
     new THREE.BoxGeometry(0.9, 1.85, 0.09),
-    standard(0x34271f, 0.86),
+    cachedStandard("house-door", 0x34271f, 0.86, 0.02),
   );
   door.position.set(0, 0.925, -depth / 2 - 0.05);
-  const windowMaterial = new THREE.MeshStandardMaterial({
-    color: 0xe9bb67,
-    emissive: 0xb46920,
-    emissiveIntensity: 1.7,
-    roughness: 0.46,
-  });
+  const windowMaterial = worldOwnedMaterials.get("house-window") ??
+    shared(
+      new THREE.MeshStandardMaterial({
+        color: 0xe9bb67,
+        emissive: 0xb46920,
+        emissiveIntensity: 1.7,
+        roughness: 0.46,
+      }),
+    );
+  worldOwnedMaterials.set("house-window", windowMaterial);
+  const windowGeometry = new THREE.PlaneGeometry(0.58, 0.75);
+  const windows = new THREE.InstancedMesh(windowGeometry, windowMaterial, 2);
+  const windowTransform = new THREE.Object3D();
   for (const side of [-1, 1]) {
-    const window = new THREE.Mesh(new THREE.PlaneGeometry(0.55, 0.72), windowMaterial);
-    window.position.set(side * width * 0.25, height * 0.58, -depth / 2 - 0.055);
-    window.rotation.y = Math.PI;
-    group.add(window);
+    windowTransform.position.set(
+      side * width * 0.25,
+      height * 0.58,
+      -depth / 2 - 0.055,
+    );
+    windowTransform.rotation.set(0, Math.PI, 0);
+    windowTransform.scale.set(1, 1, 1);
+    windowTransform.updateMatrix();
+    windows.setMatrixAt(side === -1 ? 0 : 1, windowTransform.matrix);
   }
-  group.add(wall, roof, door);
+  windows.instanceMatrix.needsUpdate = true;
+
+  const timberMaterial = cachedStandard(
+    "house-timber",
+    0x2d211a,
+    0.9,
+    0.01,
+  );
+  const beamGeometry = new THREE.BoxGeometry(0.16, 1, 0.13);
+  const facadeBeams = new THREE.InstancedMesh(
+    beamGeometry,
+    timberMaterial,
+    7,
+  );
+  const beamTransform = new THREE.Object3D();
+  const facadeZ = -depth / 2 - 0.105;
+  const beamSpecs = [
+    { x: -width * 0.38, y: height * 0.55, sx: 1, sy: height * 0.86, rz: 0 },
+    { x: width * 0.38, y: height * 0.55, sx: 1, sy: height * 0.86, rz: 0 },
+    { x: 0, y: height * 0.55, sx: 1, sy: height * 0.86, rz: 0 },
+    { x: 0, y: height * 0.32, sx: 1, sy: width * 0.9, rz: Math.PI / 2 },
+    { x: 0, y: height * 0.75, sx: 1, sy: width * 0.9, rz: Math.PI / 2 },
+    { x: -width * 0.19, y: height * 0.56, sx: 1, sy: height * 0.44, rz: -0.55 },
+    { x: width * 0.19, y: height * 0.56, sx: 1, sy: height * 0.44, rz: 0.55 },
+  ];
+  for (const [index, spec] of beamSpecs.entries()) {
+    beamTransform.position.set(spec.x, spec.y, facadeZ);
+    beamTransform.rotation.set(0, 0, spec.rz);
+    beamTransform.scale.set(spec.sx, spec.sy, 1);
+    beamTransform.updateMatrix();
+    facadeBeams.setMatrixAt(index, beamTransform.matrix);
+  }
+  facadeBeams.instanceMatrix.needsUpdate = true;
+  facadeBeams.castShadow = true;
+
+  const chimney = new THREE.Mesh(
+    new THREE.BoxGeometry(0.72, Math.max(1.4, height * 0.24), 0.72),
+    cachedStandard("house-chimney", 0x4d4842, 0.96, 0.01),
+  );
+  chimney.position.set(
+    width * 0.27,
+    height + Math.min(2.8, height * 0.45) * 0.72,
+    depth * 0.18,
+  );
+  chimney.castShadow = true;
+  group.add(
+    foundation,
+    wall,
+    roof,
+    door,
+    windows,
+    facadeBeams,
+    chimney,
+  );
   return group;
 }
 
@@ -370,14 +738,14 @@ function createCathedral() {
   const group = new THREE.Group();
   group.name = "vesper-cathedral";
   const paleStone = applySurfaceTexture(
-    standard(0x8e8d88, 0.93, 0.02),
+    standard(0xf1eee8, 0.93, 0.02),
     "/textures/gloam/limestone-ashlar.jpg",
     5,
     5,
     0.08,
   );
   const darkRoof = applySurfaceTexture(
-    standard(0x393d42, 0.74, 0.12),
+    standard(0xaeb4ba, 0.74, 0.12),
     "/textures/gloam/wet-slate.jpg",
     5,
     5,
@@ -433,20 +801,299 @@ function addLantern(group: THREE.Group, x: number, y: number, z: number, intensi
   group.add(lantern, light);
 }
 
+function createLanternRing(radius: number) {
+  const group = new THREE.Group();
+  group.name = "lantern-ring";
+  const count = 12;
+  const posts = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.07, 0.11, 3.1, 7),
+    cachedStandard("lantern-post", 0x262a2c, 0.42, 0.72),
+    count,
+  );
+  const lanternMaterial = worldOwnedMaterials.get("lantern-glow") ??
+    shared(
+      new THREE.MeshStandardMaterial({
+        color: 0xffd38a,
+        emissive: 0xff8a2e,
+        emissiveIntensity: 5,
+        roughness: 0.2,
+      }),
+    );
+  worldOwnedMaterials.set("lantern-glow", lanternMaterial);
+  const lanterns = new THREE.InstancedMesh(
+    new THREE.OctahedronGeometry(0.22, 0),
+    lanternMaterial,
+    count,
+  );
+  const transform = new THREE.Object3D();
+  for (let index = 0; index < count; index += 1) {
+    const angle = (index / count) * Math.PI * 2;
+    const x = Math.cos(angle) * (radius - 18);
+    const z = Math.sin(angle) * (radius - 18);
+    transform.position.set(x, 1.55, z);
+    transform.scale.set(1, 1, 1);
+    transform.rotation.set(0, 0, 0);
+    transform.updateMatrix();
+    posts.setMatrixAt(index, transform.matrix);
+    transform.position.y = 3.22;
+    transform.updateMatrix();
+    lanterns.setMatrixAt(index, transform.matrix);
+    const light = new THREE.PointLight(0xff9a45, 2.2, 22, 2);
+    light.position.set(x, 3.22, z);
+    light.userData.lantern = true;
+    group.add(light);
+  }
+  posts.instanceMatrix.needsUpdate = true;
+  lanterns.instanceMatrix.needsUpdate = true;
+  posts.castShadow = true;
+  group.add(posts, lanterns);
+  return group;
+}
+
+function createCityStreets(radius: number) {
+  const geometries: THREE.BufferGeometry[] = [];
+  const addBox = (
+    width: number,
+    depth: number,
+    x: number,
+    z: number,
+  ) => {
+    const geometry = new THREE.BoxGeometry(width, 0.14, depth);
+    geometry.translate(x, 0.07, z);
+    geometries.push(geometry);
+  };
+  addBox(13, radius * 1.86, 0, 0);
+  addBox(radius * 1.72, 11, 0, radius * 0.24);
+  addBox(radius * 1.58, 7, 0, -radius * 0.43);
+  addBox(7, radius * 1.55, -radius * 0.43, 0);
+  addBox(7, radius * 1.55, radius * 0.43, 0);
+  const plaza = new THREE.CylinderGeometry(
+    radius * 0.22,
+    radius * 0.22,
+    0.16,
+    32,
+  );
+  plaza.translate(0, 0.08, radius * 0.24);
+  geometries.push(plaza);
+  const merged = mergeGeometries(geometries, false);
+  for (const geometry of geometries) geometry.dispose();
+  if (!merged) return new THREE.Group();
+  const streets = new THREE.Mesh(
+    merged,
+    cachedStandard(
+      "city-streets",
+      0xf0e7da,
+      0.98,
+      0,
+      {
+        path: "/textures/gloam/king-road.jpg",
+        repeatX: 2,
+        repeatY: 10,
+        bumpScale: 0.1,
+      },
+    ),
+  );
+  streets.name = "cobbled-city-streets";
+  streets.receiveShadow = true;
+  const group = new THREE.Group();
+  group.add(streets);
+  return group;
+}
+
+function createStreetFurniture(seed: number, radius: number) {
+  const group = new THREE.Group();
+  group.name = "street-furniture";
+  const random = seededRandom(seed);
+  const crateCount = 18;
+  const crates = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(0.9, 0.9, 0.9),
+    cachedStandard("street-crates", 0x4b3525, 0.88, 0.01),
+    crateCount,
+  );
+  const transform = new THREE.Object3D();
+  for (let index = 0; index < crateCount; index += 1) {
+    const side = index % 2 ? -1 : 1;
+    const along = -radius * 0.62 + (index / (crateCount - 1)) * radius * 1.24;
+    transform.position.set(
+      side * (8.4 + random() * 3.2),
+      0.45,
+      along + (random() - 0.5) * 5,
+    );
+    const scale = 0.72 + random() * 0.48;
+    transform.scale.set(scale, scale, scale);
+    transform.rotation.set(0, random() * Math.PI * 0.5, 0);
+    transform.updateMatrix();
+    crates.setMatrixAt(index, transform.matrix);
+  }
+  crates.castShadow = true;
+  crates.receiveShadow = true;
+  crates.instanceMatrix.needsUpdate = true;
+
+  const barrelCount = 12;
+  const barrels = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.42, 0.48, 1.05, 10),
+    cachedStandard("street-barrels", 0x3b2a20, 0.82, 0.02),
+    barrelCount,
+  );
+  for (let index = 0; index < barrelCount; index += 1) {
+    const side = index % 2 ? -1 : 1;
+    transform.position.set(
+      side * (radius * 0.43 + 5),
+      0.53,
+      -radius * 0.5 + (index / (barrelCount - 1)) * radius,
+    );
+    transform.scale.setScalar(0.82 + random() * 0.3);
+    transform.rotation.set(0, random() * Math.PI, 0);
+    transform.updateMatrix();
+    barrels.setMatrixAt(index, transform.matrix);
+  }
+  barrels.castShadow = true;
+  barrels.instanceMatrix.needsUpdate = true;
+  group.add(crates, barrels);
+  return group;
+}
+
+function createGatehouse(
+  radius: number,
+  stone: THREE.Material,
+  roof: THREE.Material,
+) {
+  const group = new THREE.Group();
+  group.name = "south-gatehouse";
+  for (const side of [-1, 1]) {
+    const tower = createTower(5.2, 17, stone, roof);
+    tower.position.set(side * 12, 0, radius - 1);
+    group.add(tower);
+  }
+  const lintel = new THREE.Mesh(
+    new THREE.BoxGeometry(16, 3.5, 4.8),
+    stone,
+  );
+  lintel.position.set(0, 14.5, radius - 1);
+  lintel.castShadow = true;
+  const bannerMaterial = cachedStandard(
+    "gate-banner",
+    0x5a1820,
+    0.92,
+    0.01,
+  );
+  const banners = new THREE.InstancedMesh(
+    new THREE.PlaneGeometry(2.1, 5.2, 1, 3),
+    bannerMaterial,
+    2,
+  );
+  const transform = new THREE.Object3D();
+  for (const side of [-1, 1]) {
+    transform.position.set(side * 6, 11.4, radius - 3.43);
+    transform.rotation.set(0, 0, 0);
+    transform.scale.set(1, 1, 1);
+    transform.updateMatrix();
+    banners.setMatrixAt(side === -1 ? 0 : 1, transform.matrix);
+  }
+  banners.instanceMatrix.needsUpdate = true;
+  group.add(lintel, banners);
+  addLantern(group, -7.3, 7.5, radius - 3.5, 3.2);
+  addLantern(group, 7.3, 7.5, radius - 3.5, 3.2);
+  return group;
+}
+
+function batchStaticSettlement(root: THREE.Group) {
+  root.updateWorldMatrix(true, true);
+  const rootInverse = root.matrixWorld.clone().invert();
+  const batches = new Map<
+    string,
+    {
+      material: THREE.Material;
+      geometries: THREE.BufferGeometry[];
+    }
+  >();
+  const sources: THREE.Mesh[] = [];
+  const collisionProxyMaterial = cachedStandard(
+    "collision-proxy",
+    0x000000,
+    1,
+    0,
+  );
+  collisionProxyMaterial.visible = false;
+
+  root.traverse((object) => {
+    if (
+      !(object instanceof THREE.Mesh) ||
+      object instanceof THREE.InstancedMesh ||
+      object.userData.noBatch ||
+      object.material instanceof Array ||
+      object.material.transparent
+    ) {
+      return;
+    }
+    if (object.userData.cameraCollision) {
+      const bounds = new THREE.Box3().setFromObject(object);
+      const size = bounds.getSize(new THREE.Vector3());
+      const center = bounds.getCenter(new THREE.Vector3()).applyMatrix4(
+        rootInverse,
+      );
+      const proxy = markCollision(
+        new THREE.Mesh(
+          new THREE.BoxGeometry(size.x, size.y, size.z),
+          collisionProxyMaterial,
+        ),
+      );
+      proxy.name = "settlement-collision-proxy";
+      proxy.userData.noBatch = true;
+      proxy.position.copy(center);
+      root.add(proxy);
+      object.userData.cameraCollision = false;
+    }
+    const material = object.material as THREE.Material;
+    const entry = batches.get(material.uuid) ?? {
+      material,
+      geometries: [],
+    };
+    const localMatrix = rootInverse.clone().multiply(object.matrixWorld);
+    entry.geometries.push(object.geometry.clone().applyMatrix4(localMatrix));
+    batches.set(material.uuid, entry);
+    sources.push(object);
+  });
+
+  for (const source of sources) source.removeFromParent();
+  const disposed = new Set<THREE.BufferGeometry>();
+  for (const source of sources) {
+    if (disposed.has(source.geometry)) continue;
+    source.geometry.dispose();
+    disposed.add(source.geometry);
+  }
+  let batchIndex = 0;
+  for (const entry of batches.values()) {
+    const geometry = mergeGeometries(entry.geometries, false);
+    for (const source of entry.geometries) source.dispose();
+    if (!geometry) continue;
+    const mesh = new THREE.Mesh(geometry, entry.material);
+    mesh.name = `settlement-batch-${batchIndex}`;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    root.add(mesh);
+    batchIndex += 1;
+  }
+}
+
 function createCity(id: string) {
   const group = new THREE.Group();
   group.name = `city-${id}`;
   const blackthorn = id === "blackthorn";
   const dunmere = id === "dunmere";
   const stone = applySurfaceTexture(
-    standard(blackthorn ? 0x555a5c : dunmere ? 0x77736b : 0x85857f, 0.94, 0.03),
+    standard(
+      blackthorn ? 0xc9ced0 : dunmere ? 0xded8cf : 0xebe8e1,
+      0.94,
+      0.03,
+    ),
     "/textures/gloam/limestone-ashlar.jpg",
     5,
     5,
     0.085,
   );
   const roof = applySurfaceTexture(
-    standard(blackthorn ? 0x252c31 : 0x343237, 0.82, 0.08),
+    standard(blackthorn ? 0x8e989f : 0xaaa4ad, 0.82, 0.08),
     "/textures/gloam/wet-slate.jpg",
     4,
     4,
@@ -454,6 +1101,7 @@ function createCity(id: string) {
   );
   const radius = blackthorn ? 115 : id === "vesperhold" ? 120 : 96;
   const wallHeight = blackthorn ? 13 : 10;
+  group.add(createCityStreets(radius));
   const wallSegments = [
     { x: 0, z: -radius, width: radius * 2, depth: 5 },
     { x: -radius, z: 0, width: 5, depth: radius * 2 },
@@ -483,25 +1131,68 @@ function createCity(id: string) {
     tower.position.set(x, 0, z);
     group.add(tower);
   }
+  group.add(createGatehouse(radius, stone, roof));
 
   const random = seededRandom(id === "vesperhold" ? 111 : id === "dunmere" ? 222 : 333);
   const houseCount = id === "vesperhold" ? 28 : 22;
+  const candidates: Array<{ x: number; z: number; rotation: number }> = [];
+  const columns = [-0.68, -0.43, -0.21, 0.21, 0.43, 0.68];
+  const rows = [-0.66, -0.42, -0.18, 0.08, 0.36, 0.65];
+  for (const row of rows) {
+    for (const column of columns) {
+      const x = column * radius;
+      const z = row * radius;
+      const cathedralClearance =
+        id === "vesperhold" &&
+        Math.abs(x) < radius * 0.3 &&
+        z > -radius * 0.42 &&
+        z < radius * 0.16;
+      const keepClearance =
+        blackthorn &&
+        Math.abs(x) < radius * 0.31 &&
+        z > -radius * 0.42 &&
+        z < radius * 0.12;
+      const marketClearance =
+        dunmere &&
+        Math.abs(x) < radius * 0.27 &&
+        z > radius * 0.05 &&
+        z < radius * 0.42;
+      if (cathedralClearance || keepClearance || marketClearance) continue;
+      candidates.push({
+        x,
+        z,
+        rotation: column < 0 ? -Math.PI / 2 : Math.PI / 2,
+      });
+    }
+  }
+  candidates.sort(() => random() - 0.5);
   for (let index = 0; index < houseCount; index += 1) {
-    const angle = random() * Math.PI * 2;
-    const distance = 25 + random() * (radius - 42);
+    const plot = candidates[index];
+    if (!plot) break;
     const width = 6 + random() * 5;
     const height = 5 + random() * (blackthorn ? 6 : 4);
     const house = createHouse(
       width,
       height,
       7 + random() * 5,
-      dunmere ? 0x696153 : blackthorn ? 0x515355 : 0x79736a,
-      blackthorn ? 0x20262b : 0x373237,
+      dunmere ? 0xded6ca : blackthorn ? 0xc6cacc : 0xe8e2d8,
+      blackthorn ? 0x8b969d : 0xa8a0aa,
     );
-    house.position.set(Math.cos(angle) * distance, 0, Math.sin(angle) * distance);
-    house.rotation.y = -angle + Math.PI / 2 + (random() - 0.5) * 0.45;
+    house.position.set(
+      plot.x + (random() - 0.5) * 3.5,
+      0,
+      plot.z + (random() - 0.5) * 3.5,
+    );
+    house.rotation.y = plot.rotation + (random() - 0.5) * 0.08;
     group.add(house);
   }
+  group.add(
+    createStreetFurniture(
+      id === "vesperhold" ? 711 : id === "dunmere" ? 722 : 733,
+      radius,
+    ),
+  );
+  batchStaticSettlement(group);
 
   if (id === "vesperhold") {
     const cathedral = createCathedral();
@@ -524,10 +1215,7 @@ function createCity(id: string) {
     keep.position.set(0, 0, -18);
     group.add(keep);
   }
-  for (let index = 0; index < 12; index += 1) {
-    const angle = (index / 12) * Math.PI * 2;
-    addLantern(group, Math.cos(angle) * (radius - 18), 3.2, Math.sin(angle) * (radius - 18), 2.2);
-  }
+  group.add(createLanternRing(radius));
   return group;
 }
 
@@ -540,8 +1228,8 @@ function createPort(id: string) {
       6 + random() * 5,
       5 + random() * 4,
       7 + random() * 5,
-      id === "greyhaven" ? 0x655e55 : 0x596268,
-      id === "greyhaven" ? 0x373034 : 0x28343a,
+      id === "greyhaven" ? 0xd9d2c8 : 0xcbd9de,
+      id === "greyhaven" ? 0xa09aa2 : 0x91a2ab,
     );
     house.position.set(-60 + (index % 5) * 30 + random() * 6, 0, -65 + Math.floor(index / 5) * 30);
     house.rotation.y = (random() - 0.5) * 0.4;
@@ -564,6 +1252,7 @@ function createPort(id: string) {
       group.add(leftPost, rightPost);
     }
   }
+  batchStaticSettlement(group);
   const landmarkKit = new THREE.Group();
   landmarkKit.name = "procedural-port-landmarks";
   const lighthouse = createTower(
@@ -590,6 +1279,66 @@ function createPort(id: string) {
   crane.position.set(65, 0, 20);
   landmarkKit.add(crane);
   group.add(landmarkKit);
+  return group;
+}
+
+function createVillage(id: string) {
+  const group = new THREE.Group();
+  group.name = `village-${id}`;
+  const seed = id === "bellcross" ? 610 : id === "fenwatch" ? 620 : id === "rowanstead" ? 630 : 640;
+  const random = seededRandom(seed);
+  const palette =
+    id === "fenwatch"
+      ? [0x7b786d, 0x454941]
+      : id === "rowanstead"
+        ? [0x9a8d74, 0x39483c]
+        : id === "saltmere"
+          ? [0xa49b87, 0x47545b]
+          : [0xa99b82, 0x55453b];
+  const houseCount = id === "bellcross" ? 11 : 9;
+  for (let index = 0; index < houseCount; index += 1) {
+    const angle = (index / houseCount) * Math.PI * 2 + random() * 0.25;
+    const radius = 27 + (index % 3) * 10 + random() * 5;
+    const house = createHouse(
+      6 + random() * 3,
+      5 + random() * 2.5,
+      7 + random() * 3,
+      palette[0],
+      palette[1],
+    );
+    house.position.set(Math.cos(angle) * radius, 0, Math.sin(angle) * radius);
+    house.rotation.y = -angle + Math.PI / 2;
+    group.add(house);
+  }
+  if (id === "bellcross") {
+    for (const side of [-1, 1]) {
+      const field = new THREE.Mesh(
+        new THREE.PlaneGeometry(46, 22),
+        standard(side < 0 ? 0x8b7546 : 0x73683f, 1),
+      );
+      field.rotation.x = -Math.PI / 2;
+      field.position.set(side * 48, 0.08, 18);
+      field.receiveShadow = true;
+      group.add(field);
+    }
+  }
+  if (id === "fenwatch") {
+    for (const side of [-1, 1]) {
+      const boardwalk = markCollision(
+        new THREE.Mesh(new THREE.BoxGeometry(4.5, 0.5, 58), standard(0x44372a, 0.96)),
+      );
+      boardwalk.position.set(side * 13, 0.45, 1);
+      group.add(boardwalk);
+    }
+  }
+  const square = new THREE.Mesh(
+    new THREE.CylinderGeometry(15, 15.5, 0.3, 16),
+    standard(0x817665, 0.98),
+  );
+  square.position.y = 0.15;
+  square.receiveShadow = true;
+  group.add(square, createLanternRing(42));
+  batchStaticSettlement(group);
   return group;
 }
 
@@ -780,14 +1529,27 @@ class WorldRuntime implements GloamWorldRuntime {
   private readonly streamer = new WorldStreamer();
   private readonly cells = new Map<WorldCellId, CellRuntime>();
   private readonly collisionBoxes: CollisionBox[] = [];
-  private readonly authoredLandmarks = new Set<
-    "cathedral" | "keep" | "port" | "dungeon"
-  >();
+  private readonly persistentCollisionBoxes: CollisionBox[] = [];
+  private readonly persistentCollisionMeshes: THREE.Object3D[] = [];
+  private readonly nearbyCollisionBoxes: CollisionBox[] = [];
+  private readonly nearbyCollisionMeshes: THREE.Object3D[] = [];
+  private collisionBoxCellX = Number.NaN;
+  private collisionBoxCellZ = Number.NaN;
+  private collisionMeshSignature = "";
+  private readonly persistentShadowRoots = new Set<THREE.Object3D>();
+  private readonly authoredLandmarks = new Set<AuthoredLandmarkKind>();
   private readonly water: THREE.Mesh;
   private readonly waterMaterial: THREE.MeshPhysicalMaterial;
   private readonly rain: THREE.Points;
   private readonly sun = new THREE.DirectionalLight(0xcfd8dc, 3.8);
+  private shadowElapsed = 0;
   private currentRegion: RegionId = "gloam-coast";
+  private currentQualityPreset: GraphicsSettings["preset"] = "auto";
+  private lastStreamingSignature = "";
+  private activeCellIds: WorldCellId[] = [];
+  private pendingCellPreloads: WorldCellId[] = [];
+  private lastShadowSignature = "";
+  private disposed = false;
 
   private removeCollisionBoxesForRoot(root: THREE.Object3D) {
     for (let index = this.collisionBoxes.length - 1; index >= 0; index -= 1) {
@@ -796,14 +1558,33 @@ class WorldRuntime implements GloamWorldRuntime {
         this.collisionBoxes.splice(index, 1);
       }
     }
+    for (
+      let index = this.persistentCollisionBoxes.length - 1;
+      index >= 0;
+      index -= 1
+    ) {
+      const owner = this.persistentCollisionBoxes[index].owner;
+      if (owner && (owner === root || root.getObjectById(owner.id))) {
+        this.persistentCollisionBoxes.splice(index, 1);
+      }
+    }
+    for (const runtime of this.cells.values()) {
+      for (let index = runtime.collisionBoxes.length - 1; index >= 0; index -= 1) {
+        const owner = runtime.collisionBoxes[index].owner;
+        if (owner && (owner === root || root.getObjectById(owner.id))) {
+          runtime.collisionBoxes.splice(index, 1);
+        }
+      }
+    }
   }
 
   constructor() {
+    worldRuntimeOwners += 1;
     this.group.name = "gloam-coast-runtime";
     this.overworld.name = "streamed-overworld";
     const sky = createGradientSky();
     this.overworld.add(sky);
-    const hemisphere = new THREE.HemisphereLight(0xc4d2d2, 0x313027, 2.45);
+    const hemisphere = new THREE.HemisphereLight(0xd3dedd, 0x3a372e, 3.05);
     this.sun.position.set(-240, 330, 110);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(2048, 2048);
@@ -812,7 +1593,14 @@ class WorldRuntime implements GloamWorldRuntime {
     this.sun.shadow.camera.top = 120;
     this.sun.shadow.camera.bottom = -120;
     this.sun.shadow.camera.far = 700;
-    this.overworld.add(hemisphere, this.sun, createRoads());
+    this.overworld.add(
+      hemisphere,
+      this.sun,
+      this.sun.target,
+      createWorldTerrainHlod(),
+      createWorldLandmarkHlod(),
+      createRoads(),
+    );
 
     this.waterMaterial = new THREE.MeshPhysicalMaterial({
       color: 0x183c4a,
@@ -829,6 +1617,17 @@ class WorldRuntime implements GloamWorldRuntime {
     this.water.position.set(0, 0.18, 740);
     this.water.receiveShadow = true;
     this.overworld.add(this.water);
+    for (const lake of LAKES) {
+      const lakeWater = new THREE.Mesh(
+        new THREE.CircleGeometry(lake.radius, 48),
+        this.waterMaterial,
+      );
+      lakeWater.name = `water-${lake.id}`;
+      lakeWater.rotation.x = -Math.PI / 2;
+      lakeWater.position.set(lake.position.x, lake.position.y + 0.22, lake.position.z);
+      lakeWater.receiveShadow = true;
+      this.overworld.add(lakeWater);
+    }
 
     const rainCount = 1800;
     const positions = new Float32Array(rainCount * 3);
@@ -865,6 +1664,154 @@ class WorldRuntime implements GloamWorldRuntime {
     return gloamTerrainHeight(x, z) + 1.05;
   }
 
+  prewarmLandmarkCells() {
+    const ids = new Set<WorldCellId>();
+    for (const landmark of [...SETTLEMENTS, ...DUNGEONS, ...LAKES]) {
+      const [id] = selectActiveCells("gloam-coast", landmark.position, 0);
+      if (id) ids.add(id);
+    }
+    const landmarkIds = [...ids];
+    this.streamer.preload(landmarkIds);
+  }
+
+  warmDestination(position: Vec3State, quality: GraphicsSettings) {
+    const radius = streamingRadiusForPreset(quality.preset);
+    const activeIds = selectActiveCells("gloam-coast", position, radius);
+    const retainedIds = selectActiveCells(
+      "gloam-coast",
+      position,
+      radius + 1,
+    );
+    this.streamer.preload(retainedIds);
+
+    // Materialize only the destination's center cell synchronously. Its HLOD
+    // remains underneath while the remaining active and retained rings are
+    // activated one per frame, avoiding a large travel-time allocation spike.
+    const [centerId] = selectActiveCells("gloam-coast", position, 0);
+    if (centerId && !this.cells.has(centerId)) {
+      const runtime = this.createCell(centerId);
+      runtime.group.visible = true;
+    }
+    this.queueCellPreloads([
+      ...activeIds.filter((id) => id !== centerId),
+      ...retainedIds.filter((id) => !activeIds.includes(id)),
+    ]);
+    return activeIds;
+  }
+
+  collisionMeshesNear(
+    region: RegionId,
+    position: Vec3State,
+    radius = 1,
+  ) {
+    const signature = streamingSignature(region, position, radius);
+    if (signature === this.collisionMeshSignature) {
+      return this.nearbyCollisionMeshes;
+    }
+    this.collisionMeshSignature = signature;
+    this.nearbyCollisionMeshes.length = 0;
+    if (region === "gloam-coast") {
+      for (const id of selectActiveCells(region, position, radius)) {
+        const runtime = this.cells.get(id);
+        if (!runtime) continue;
+        this.nearbyCollisionMeshes.push(...runtime.collisionMeshes);
+      }
+      this.nearbyCollisionMeshes.push(...this.persistentCollisionMeshes);
+      return this.nearbyCollisionMeshes;
+    }
+    for (const mesh of this.persistentCollisionMeshes) {
+      if (mesh.userData.collisionRegion === region) {
+        this.nearbyCollisionMeshes.push(mesh);
+      }
+    }
+    return this.nearbyCollisionMeshes;
+  }
+
+  private queueCellPreloads(ids: readonly WorldCellId[]) {
+    const queued = new Set(this.pendingCellPreloads);
+    for (const id of ids) {
+      if (this.cells.has(id) || queued.has(id)) continue;
+      this.pendingCellPreloads.push(id);
+      queued.add(id);
+    }
+  }
+
+  private rememberShadowEligibility(root: THREE.Object3D) {
+    root.traverse((object) => {
+      if (object.castShadow) object.userData.shadowEligible = true;
+    });
+  }
+
+  private setShadowCasters(root: THREE.Object3D, enabled: boolean) {
+    root.traverse((object) => {
+      if (object.userData.shadowEligible) object.castShadow = enabled;
+    });
+  }
+
+  private refreshShadowCasters(
+    player: Vec3State,
+    quality: GraphicsSettings,
+  ) {
+    if (quality.shadowSize <= 0) return;
+    const cellRadius = shadowCasterCellRadiusForPreset(quality.preset);
+    const shadowDistance = WORLD_CELL_SIZE * cellRadius;
+    const shadowDistanceSquared = shadowDistance * shadowDistance;
+    for (const runtime of this.cells.values()) {
+      this.refreshCellShadowCasters(runtime, player, shadowDistanceSquared);
+    }
+    for (const root of this.persistentShadowRoots) {
+      const dx = root.position.x - player.x;
+      const dz = root.position.z - player.z;
+      this.setShadowCasters(
+        root,
+        dx * dx + dz * dz <= shadowDistanceSquared,
+      );
+    }
+    this.lastShadowSignature = `${streamingSignature(
+      "gloam-coast",
+      player,
+      0,
+    )}:${quality.preset}:${quality.shadowSize}`;
+  }
+
+  private refreshCellShadowCasters(
+    runtime: CellRuntime,
+    player: Vec3State,
+    shadowDistanceSquared: number,
+  ) {
+    const dx = runtime.centerX - player.x;
+    const dz = runtime.centerZ - player.z;
+    this.setShadowCasters(
+      runtime.group,
+      dx * dx + dz * dz <= shadowDistanceSquared,
+    );
+  }
+
+  private collisionBoxesNear(position: Vec3State) {
+    const cell = worldToCell(position.x, position.z);
+    if (
+      cell.x === this.collisionBoxCellX &&
+      cell.z === this.collisionBoxCellZ
+    ) {
+      return this.nearbyCollisionBoxes;
+    }
+    this.collisionBoxCellX = cell.x;
+    this.collisionBoxCellZ = cell.z;
+    this.nearbyCollisionBoxes.length = 0;
+    for (let dz = -1; dz <= 1; dz += 1) {
+      for (let dx = -1; dx <= 1; dx += 1) {
+        const runtime = this.cells.get(
+          cellKey("gloam-coast", cell.x + dx, cell.z + dz),
+        );
+        if (runtime) {
+          this.nearbyCollisionBoxes.push(...runtime.collisionBoxes);
+        }
+      }
+    }
+    this.nearbyCollisionBoxes.push(...this.persistentCollisionBoxes);
+    return this.nearbyCollisionBoxes;
+  }
+
   update(
     delta: number,
     elapsed: number,
@@ -874,52 +1821,126 @@ class WorldRuntime implements GloamWorldRuntime {
     dayTime: number,
     raining: boolean,
   ) {
-    if (region !== this.currentRegion) this.setRegion(region);
+    const qualityChanged = quality.preset !== this.currentQualityPreset;
+    if (qualityChanged) {
+      this.currentQualityPreset = quality.preset;
+      this.applyLanternBudget(this.group);
+    }
+    if (region !== this.currentRegion) {
+      this.setRegion(region);
+      this.lastStreamingSignature = "";
+      this.pendingCellPreloads.length = 0;
+    }
     const radius = streamingRadiusForPreset(quality.preset);
-    const decision = this.streamer.update(region, player, radius);
-    if (region === "gloam-coast") {
-      for (const id of decision.preload) this.createCell(id);
-      for (const id of decision.unload) {
-        const runtime = this.cells.get(id);
-        if (runtime) runtime.group.visible = false;
+    const nextStreamingSignature = streamingSignature(region, player, radius);
+    let activeCellsChanged: WorldCellId[] | null = null;
+    if (nextStreamingSignature !== this.lastStreamingSignature) {
+      const decision = this.streamer.update(region, player, radius);
+      if (region === "gloam-coast") {
+        for (const id of decision.unload) {
+          const runtime = this.cells.get(id);
+          if (runtime) runtime.group.visible = false;
+        }
+        const missingActiveCells: WorldCellId[] = [];
+        for (const id of decision.active) {
+          const runtime = this.cells.get(id);
+          if (runtime) runtime.group.visible = true;
+          else missingActiveCells.push(id);
+        }
+        const retainedIds = selectActiveCells(region, player, radius + 1);
+        const retained = new Set(retainedIds);
+        this.streamer.preload(retainedIds);
+        this.pendingCellPreloads = this.pendingCellPreloads.filter((id) =>
+          retained.has(id),
+        );
+        const activeMissing = new Set(missingActiveCells);
+        this.pendingCellPreloads = [
+          ...missingActiveCells,
+          ...this.pendingCellPreloads.filter((id) => !activeMissing.has(id)),
+        ];
+        this.queueCellPreloads(
+          retainedIds.filter((id) => !decision.active.includes(id)),
+        );
+        for (const id of this.cells.keys()) {
+          if (!retained.has(id)) this.disposeCell(id);
+        }
       }
-      for (const id of decision.active) {
-        const runtime = this.cells.get(id) ?? this.createCell(id);
-        runtime.group.visible = true;
-      }
-      const retained = new Set(
-        selectActiveCells(region, player, radius + 1),
+      this.activeCellIds = decision.active;
+      activeCellsChanged = this.activeCellIds;
+      this.lastStreamingSignature = nextStreamingSignature;
+      const landmarkHlod = this.overworld.getObjectByName(
+        "continuous-world-landmark-hlod",
       );
-      for (const id of this.cells.keys()) {
-        if (!retained.has(id)) this.disposeCell(id);
+      landmarkHlod?.userData.updateNearPlayer?.(player);
+    }
+
+    if (region === "gloam-coast") {
+      const preloadId = this.pendingCellPreloads.shift();
+      if (preloadId && !this.cells.has(preloadId)) {
+        const runtime = this.createCell(preloadId);
+        runtime.group.visible = this.activeCellIds.includes(preloadId);
+        if (quality.shadowSize > 0) {
+          const shadowRadius =
+            WORLD_CELL_SIZE * shadowCasterCellRadiusForPreset(quality.preset);
+          this.refreshCellShadowCasters(
+            runtime,
+            player,
+            shadowRadius * shadowRadius,
+          );
+        }
       }
+    }
+
+    const shadowSignature = `${streamingSignature(
+      "gloam-coast",
+      player,
+      0,
+    )}:${quality.preset}:${quality.shadowSize}`;
+    if (
+      region === "gloam-coast" &&
+      quality.shadowSize > 0 &&
+      (qualityChanged || shadowSignature !== this.lastShadowSignature)
+    ) {
+      this.refreshShadowCasters(player, quality);
     }
 
     this.rain.visible = raining && quality.features.particles;
     this.rain.position.set(player.x, 0, player.z);
     const rainPositions = this.rain.geometry.attributes.position;
-    for (let index = 0; index < rainPositions.count; index += 1) {
-      let y = rainPositions.getY(index) - delta * 24;
-      if (y < 0) y += 55;
-      rainPositions.setY(index, y);
+    const visibleRainCount = Math.min(
+      rainPositions.count,
+      quality.particleBudget,
+    );
+    this.rain.geometry.setDrawRange(0, visibleRainCount);
+    if (this.rain.visible) {
+      for (let index = 0; index < visibleRainCount; index += 1) {
+        let y = rainPositions.getY(index) - delta * 24;
+        if (y < 0) y += 55;
+        rainPositions.setY(index, y);
+      }
+      rainPositions.needsUpdate = true;
     }
-    rainPositions.needsUpdate = true;
     this.waterMaterial.normalScale?.set(
       0.15 + Math.sin(elapsed * 0.28) * 0.04,
       0.16 + Math.cos(elapsed * 0.31) * 0.04,
     );
     const sunAngle = dayTime * Math.PI * 2 - Math.PI / 2;
     this.sun.position.set(
-      Math.cos(sunAngle) * 350,
+      player.x + Math.cos(sunAngle) * 350,
       Math.max(35, Math.sin(sunAngle) * 340),
-      Math.sin(sunAngle * 0.7) * 260,
+      player.z + Math.sin(sunAngle * 0.7) * 260,
     );
+    this.sun.target.position.set(player.x, 0, player.z);
     this.sun.intensity = 1.45 + Math.max(0, Math.sin(sunAngle)) * 3.4;
-    for (const entry of this.group.children) {
-      if (!(entry instanceof THREE.PointLight) || !entry.userData.lantern) continue;
-      entry.intensity = this.sun.intensity < 1.5 ? 4 : 1.5;
+    if (quality.shadowSize > 0) {
+      this.shadowElapsed += delta;
+      const shadowInterval = shadowUpdateIntervalForPreset(quality.preset);
+      if (this.shadowElapsed >= shadowInterval) {
+        this.sun.shadow.needsUpdate = true;
+        this.shadowElapsed = 0;
+      }
     }
-    return decision.active;
+    return activeCellsChanged;
   }
 
   private setRegion(region: RegionId) {
@@ -933,8 +1954,15 @@ class WorldRuntime implements GloamWorldRuntime {
         this.interiors.set(region, interior);
         this.group.add(interior);
         interior.traverse((object) => {
-          if (object.userData.cameraCollision) this.collisionMeshes.push(object);
+          if (object.userData.cameraCollision) {
+            object.userData.collisionRegion = region;
+            this.collisionMeshes.push(object);
+            this.persistentCollisionMeshes.push(object);
+          }
         });
+        this.rememberShadowEligibility(interior);
+        this.applyLanternBudget(interior);
+        this.collisionMeshSignature = "";
       }
       interior.visible = true;
     }
@@ -982,9 +2010,9 @@ class WorldRuntime implements GloamWorldRuntime {
     const colors: number[] = [];
     // Vertex color is multiplied by the ground albedo. Keep it pale enough for
     // road edges, silhouettes and vegetation to remain readable in coastal fog.
-    const low = new THREE.Color(0x91a08f);
-    const high = new THREE.Color(0xb4afa2);
-    const fen = new THREE.Color(0x738b82);
+    const low = new THREE.Color(0xf0f3ed);
+    const high = new THREE.Color(0xfff8ec);
+    const fen = new THREE.Color(0xcbdcd6);
     for (let index = 0; index < positions.count; index += 1) {
       const x = centerX + positions.getX(index);
       const z = centerZ + positions.getZ(index);
@@ -994,7 +2022,7 @@ class WorldRuntime implements GloamWorldRuntime {
         z > 440
           ? fen.clone().lerp(low, Math.max(0, Math.min(1, (500 - z) / 70)))
           : low.clone().lerp(high, THREE.MathUtils.clamp((height + 4) / 28, 0, 1));
-      const variation = 0.88 + hash2D(x * 0.1, z * 0.1, 18) * 0.12;
+      const variation = 0.94 + hash2D(x * 0.1, z * 0.1, 18) * 0.12;
       colors.push(color.r * variation, color.g * variation, color.b * variation);
     }
     geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
@@ -1069,7 +2097,12 @@ class WorldRuntime implements GloamWorldRuntime {
       let landmark: THREE.Group | undefined;
       let position: Vec3State | undefined;
       if (site) {
-        landmark = site.kind === "city" ? createCity(site.id) : createPort(site.id);
+        landmark =
+          site.kind === "city"
+            ? createCity(site.id)
+            : site.kind === "port"
+              ? createPort(site.id)
+              : createVillage(site.id);
         position = site.position;
       } else if (dungeon) {
         if (!this.authoredLandmarks.has("dungeon")) {
@@ -1113,13 +2146,20 @@ class WorldRuntime implements GloamWorldRuntime {
     }
     this.collisionBoxes.push(...cellCollisionBoxes);
     this.overworld.add(group);
+    this.rememberShadowEligibility(group);
+    this.applyLanternBudget(group);
     const runtime = {
       group,
       acquired,
       collisionBoxes: cellCollisionBoxes,
       collisionMeshes: cellCollisionMeshes,
+      centerX,
+      centerZ,
     };
     this.cells.set(id, runtime);
+    this.collisionBoxCellX = Number.NaN;
+    this.collisionBoxCellZ = Number.NaN;
+    this.collisionMeshSignature = "";
     return runtime;
   }
 
@@ -1149,6 +2189,9 @@ class WorldRuntime implements GloamWorldRuntime {
       if (index >= 0) this.collisionMeshes.splice(index, 1);
     }
     this.cells.delete(id);
+    this.collisionBoxCellX = Number.NaN;
+    this.collisionBoxCellZ = Number.NaN;
+    this.collisionMeshSignature = "";
   }
 
   resolveMovement(
@@ -1165,7 +2208,11 @@ class WorldRuntime implements GloamWorldRuntime {
       hitWall ||= clampedX !== nextX || clampedZ !== nextZ;
       nextX = clampedX;
       nextZ = clampedZ;
-      for (const box of this.collisionBoxes) {
+      for (const box of this.collisionBoxesNear({
+        x: nextX,
+        y: position.y,
+        z: nextZ,
+      })) {
         if (box.region !== region) continue;
         const inside =
           Math.abs(nextX - box.centerX) < box.halfX + 0.45 &&
@@ -1203,8 +2250,44 @@ class WorldRuntime implements GloamWorldRuntime {
     this.waterMaterial.needsUpdate = true;
   }
 
+  setShadowQuality(size: number) {
+    const enabled = size > 0;
+    this.sun.castShadow = enabled;
+    this.sun.shadow.autoUpdate = false;
+    if (!enabled) {
+      this.shadowElapsed = 0;
+      return;
+    }
+    this.sun.shadow.needsUpdate = true;
+    if (this.sun.shadow.mapSize.width === size) return;
+    this.sun.shadow.map?.dispose();
+    this.sun.shadow.map = null;
+    this.sun.shadow.mapSize.set(size, size);
+    this.sun.shadow.needsUpdate = true;
+  }
+
+  private applyLanternBudget(root: THREE.Object3D) {
+    let lanternIndex = 0;
+    const stride =
+      this.currentQualityPreset === "ultra"
+        ? 1
+        : this.currentQualityPreset === "high"
+          ? 2
+          : this.currentQualityPreset === "auto"
+            ? 4
+            : Number.POSITIVE_INFINITY;
+    root.traverse((object) => {
+      if (!(object instanceof THREE.PointLight) || !object.userData.lantern) {
+        return;
+      }
+      object.visible =
+        Number.isFinite(stride) && lanternIndex % stride === 0;
+      lanternIndex += 1;
+    });
+  }
+
   installAuthoredLandmark(
-    kind: "cathedral" | "keep" | "port" | "dungeon",
+    kind: AuthoredLandmarkKind,
     root: THREE.Group,
   ) {
     this.authoredLandmarks.add(kind);
@@ -1218,6 +2301,7 @@ class WorldRuntime implements GloamWorldRuntime {
         if (!standardSurface.isMeshStandardMaterial) continue;
         const label = standardSurface.name.toLowerCase();
         if (/(slate|roof)/.test(label)) {
+          ensureGeometryUv(object.geometry);
           standardSurface.map = loadTexture(
             "/textures/gloam/wet-slate.jpg",
             5,
@@ -1225,7 +2309,8 @@ class WorldRuntime implements GloamWorldRuntime {
           );
           standardSurface.bumpMap = standardSurface.map;
           standardSurface.bumpScale = 0.1;
-        } else if (/(stone|limestone|basalt|crypt)/.test(label)) {
+        } else if (/(stone|limestone|basalt|crypt|plaster|foundation|paving|well)/.test(label)) {
+          ensureGeometryUv(object.geometry);
           standardSurface.map = loadTexture(
             "/textures/gloam/limestone-ashlar.jpg",
             6,
@@ -1233,6 +2318,15 @@ class WorldRuntime implements GloamWorldRuntime {
           );
           standardSurface.bumpMap = standardSurface.map;
           standardSurface.bumpScale = 0.085;
+        } else if (/(oak|timber|wood|frame|door|bench|counter)/.test(label)) {
+          ensureGeometryUv(object.geometry);
+          standardSurface.map = loadTexture(
+            "/textures/lucid-earth-bark.jpg",
+            4,
+            4,
+          );
+          standardSurface.bumpMap = standardSurface.map;
+          standardSurface.bumpScale = 0.075;
         }
         standardSurface.needsUpdate = true;
       }
@@ -1250,12 +2344,19 @@ class WorldRuntime implements GloamWorldRuntime {
         object.castShadow = true;
         object.receiveShadow = true;
         object.userData.cameraCollision = true;
+        object.userData.collisionRegion = "gloam-coast";
         this.collisionMeshes.push(object);
+        this.persistentCollisionMeshes.push(object);
       });
       this.overworld.add(source);
-      this.collisionBoxes.push(
-        ...collisionBoxesForObject(source, "gloam-coast"),
-      );
+      const boxes = collisionBoxesForObject(source, "gloam-coast");
+      this.collisionBoxes.push(...boxes);
+      this.persistentCollisionBoxes.push(...boxes);
+      this.rememberShadowEligibility(source);
+      this.persistentShadowRoots.add(source);
+      this.collisionBoxCellX = Number.NaN;
+      this.collisionBoxCellZ = Number.NaN;
+      this.collisionMeshSignature = "";
     };
     if (kind === "cathedral") {
       const procedural = this.overworld.getObjectByName("vesper-cathedral");
@@ -1298,6 +2399,48 @@ class WorldRuntime implements GloamWorldRuntime {
       place(root, 760, 458, Math.PI);
       return;
     }
+    if (kind === "village") {
+      const villages = SETTLEMENTS.filter((entry) => entry.kind === "village");
+      for (const [index, village] of villages.entries()) {
+        const kit = index === villages.length - 1 ? root : root.clone(true);
+        kit.name = `authored-${village.id}-village-kit`;
+        place(kit, village.position.x, village.position.z, index % 2 ? Math.PI : 0);
+      }
+      return;
+    }
+    if (kind === "guild") {
+      const placements = [
+        { name: "vesperhold", x: 34, z: 206, rotation: Math.PI },
+        { name: "greyhaven", x: -792, z: 430, rotation: 0.35 },
+      ];
+      for (const [index, entry] of placements.entries()) {
+        const hall = index === placements.length - 1 ? root : root.clone(true);
+        hall.name = `authored-${entry.name}-guild-hall`;
+        place(hall, entry.x, entry.z, entry.rotation);
+      }
+      return;
+    }
+    if (kind === "market") {
+      const placements = [
+        { name: "vesperhold", x: 0, z: 285, rotation: 0 },
+        { name: "dunmere", x: -300, z: -135, rotation: 0.25 },
+        { name: "saltmere", x: -470, z: 337, rotation: 0.1 },
+      ];
+      for (const [index, entry] of placements.entries()) {
+        const market = index === placements.length - 1 ? root : root.clone(true);
+        market.name = `authored-${entry.name}-market`;
+        place(market, entry.x, entry.z, entry.rotation);
+      }
+      return;
+    }
+    if (kind === "lake") {
+      for (const [index, lake] of LAKES.entries()) {
+        const landmarks = index === LAKES.length - 1 ? root : root.clone(true);
+        landmarks.name = `authored-${lake.id}-landmarks`;
+        place(landmarks, lake.position.x, lake.position.z, index * 0.7);
+      }
+      return;
+    }
     for (const dungeon of DUNGEONS) {
       const procedural = this.overworld.getObjectByName(
         `entrance-${dungeon.id}`,
@@ -1315,6 +2458,9 @@ class WorldRuntime implements GloamWorldRuntime {
   }
 
   dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    worldRuntimeOwners = Math.max(0, worldRuntimeOwners - 1);
     this.streamer.dispose();
     const textures = new Set<THREE.Texture>();
     this.group.traverse((object) => {
@@ -1333,14 +2479,28 @@ class WorldRuntime implements GloamWorldRuntime {
       }
     });
     this.registry.dispose();
-    for (const texture of textureCache.values()) textures.add(texture);
-    if (surfaceDetail) textures.add(surfaceDetail);
-    for (const texture of textures) texture.dispose();
-    textureCache.clear();
-    surfaceDetail = null;
+    const sharedTextures = new Set(textureCache.values());
+    if (surfaceDetail) sharedTextures.add(surfaceDetail);
+    for (const texture of textures) {
+      if (!sharedTextures.has(texture)) texture.dispose();
+    }
+    if (worldRuntimeOwners === 0) {
+      for (const material of worldOwnedMaterials.values()) material.dispose();
+      worldOwnedMaterials.clear();
+      for (const texture of sharedTextures) texture.dispose();
+      textureCache.clear();
+      surfaceDetail = null;
+    }
     this.cells.clear();
+    this.pendingCellPreloads.length = 0;
     this.interiors.clear();
     this.collisionMeshes.length = 0;
+    this.collisionBoxes.length = 0;
+    this.persistentCollisionMeshes.length = 0;
+    this.persistentCollisionBoxes.length = 0;
+    this.nearbyCollisionMeshes.length = 0;
+    this.nearbyCollisionBoxes.length = 0;
+    this.persistentShadowRoots.clear();
   }
 }
 

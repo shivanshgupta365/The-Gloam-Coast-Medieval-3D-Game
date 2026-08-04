@@ -21,8 +21,18 @@ export interface StreamingDecision {
 
 export function streamingRadiusForPreset(preset: QualityPreset) {
   if (preset === "ultra") return 2;
-  if (preset === "performance") return 1;
-  return 2;
+  if (preset === "high") return 2;
+  return 1;
+}
+
+export function streamingSignature(
+  region: RegionId,
+  position: Vec3State,
+  radius: number,
+) {
+  if (region !== "gloam-coast") return `${region}:${radius}`;
+  const cell = worldToCell(position.x, position.z);
+  return `${region}:${cell.x}:${cell.z}:${radius}`;
 }
 
 export function selectActiveCells(
@@ -70,7 +80,9 @@ export class WorldStreamer {
 
   decide(region: RegionId, position: Vec3State, radius: number): StreamingDecision {
     const wanted = new Set(selectActiveCells(region, position, radius));
-    const preload = [...wanted].filter((id) => !this.active.has(id));
+    const preload = [...wanted].filter(
+      (id) => !this.active.has(id) && !this.manifests.has(id),
+    );
     const unload = [...this.active].filter((id) => !wanted.has(id));
     return { active: [...wanted], preload, unload };
   }

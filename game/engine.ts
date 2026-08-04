@@ -22,9 +22,16 @@ import cathedralAssetUrl from "./assets/gloam/vesperhold-cathedral.glb?url";
 import keepAssetUrl from "./assets/gloam/blackthorn-keep.glb?url";
 import portAssetUrl from "./assets/gloam/port-landmarks.glb?url";
 import dungeonAssetUrl from "./assets/gloam/dungeon-arch.glb?url";
+import villageAssetUrl from "./assets/gloam/village-kit.glb?url";
+import guildHallAssetUrl from "./assets/gloam/guild-hall.glb?url";
+import marketAssetUrl from "./assets/gloam/market-square.glb?url";
+import lakeAssetUrl from "./assets/gloam/lake-landmarks.glb?url";
 import { CharacterMotor, yawFromHeading } from "./character-motor";
 import {
   animateKnight,
+  animateHorse,
+  animateMountedKnight,
+  animateNpc,
   buildAnimal,
   buildEnemyModel,
   buildHorse,
@@ -44,9 +51,11 @@ import {
   emptyPerformance,
 } from "./quality";
 import {
+  getBrowserStorage,
   LEGACY_PREFERENCES_KEY,
   loadSavedGame,
   migrateLegacyPreferences,
+  SAVE_KEY,
   saveGame,
 } from "./save";
 import { createInitialState, GameSimulation } from "./simulation";
@@ -59,7 +68,8 @@ import type {
   QualityPreset,
   RegionId,
   RendererLifecycle,
-  SavedGameV2,
+  SavedGameV3,
+  TravelMode,
   Vec3State,
 } from "./types";
 import { SETTLEMENTS } from "./world-data";
@@ -75,15 +85,129 @@ const PLAYER_VISUAL_OFFSET = 1.05;
 const tmpTarget = new THREE.Vector3();
 const tmpDirection = new THREE.Vector3();
 const tmpDesired = new THREE.Vector3();
+const tmpCameraRight = new THREE.Vector3();
+const tmpCameraUp = new THREE.Vector3();
+const tmpCameraProbeOrigin = new THREE.Vector3();
+const worldUp = new THREE.Vector3(0, 1, 0);
+const CAMERA_PROBE_OFFSETS = [
+  [0, 0],
+  [0.28, 0],
+  [-0.28, 0],
+  [0, 0.22],
+  [0, -0.22],
+] as const;
+
+export interface CinematicTourShot {
+  readonly name: string;
+  readonly x: number;
+  readonly z: number;
+  readonly cameraRadius: number;
+  readonly cameraHeight: number;
+  readonly orbitRate: number;
+  readonly orbitPhase: number;
+}
+
+export const CINEMATIC_TOUR_SHOT_SECONDS = 15;
+export const CINEMATIC_TOUR_SHOTS = [
+  {
+    name: "Vesperhold · Cathedral Dawn",
+    x: 0,
+    z: 250,
+    cameraRadius: 58,
+    cameraHeight: 24,
+    orbitRate: 0.085,
+    orbitPhase: 0.2,
+  },
+  {
+    name: "King's Road · Bellcross Fields",
+    x: -145,
+    z: 72,
+    cameraRadius: 45,
+    cameraHeight: 16,
+    orbitRate: 0.07,
+    orbitPhase: 1.1,
+  },
+  {
+    name: "Dunmere · Fever Market",
+    x: -300,
+    z: -165,
+    cameraRadius: 48,
+    cameraHeight: 20,
+    orbitRate: 0.1,
+    orbitPhase: 2.2,
+  },
+  {
+    name: "Greyhaven · Salt Piers",
+    x: -760,
+    z: 455,
+    cameraRadius: 62,
+    cameraHeight: 19,
+    orbitRate: 0.075,
+    orbitPhase: 0.7,
+  },
+  {
+    name: "Saint Orla's Reach · Quarantine Chain",
+    x: 760,
+    z: 450,
+    cameraRadius: 64,
+    cameraHeight: 22,
+    orbitRate: -0.072,
+    orbitPhase: 2.8,
+  },
+  {
+    name: "The Drowned Abbey · Tidal Ruins",
+    x: -735,
+    z: -430,
+    cameraRadius: 42,
+    cameraHeight: 17,
+    orbitRate: 0.09,
+    orbitPhase: 1.8,
+  },
+  {
+    name: "Blackthorn · Hollow Prior",
+    x: 650,
+    z: -470,
+    cameraRadius: 66,
+    cameraHeight: 30,
+    orbitRate: -0.08,
+    orbitPhase: 0.4,
+  },
+  {
+    name: "The Gloam Coast · Bell and Tide",
+    x: 185,
+    z: 515,
+    cameraRadius: 76,
+    cameraHeight: 31,
+    orbitRate: 0.055,
+    orbitPhase: 2.4,
+  },
+] as const satisfies readonly CinematicTourShot[];
+export const CINEMATIC_TOUR_DURATION_SECONDS =
+  CINEMATIC_TOUR_SHOT_SECONDS * CINEMATIC_TOUR_SHOTS.length;
+
+interface TransformSnapshot {
+  position: Vec3State;
+  yaw: number;
+}
+
+function copyPosition(position: Vec3State): Vec3State {
+  return { x: position.x, y: position.y, z: position.z };
+}
+
+function shortestAngleDifference(from: number, to: number) {
+  return Math.atan2(Math.sin(to - from), Math.cos(to - from));
+}
 
 function disposeObject(root: THREE.Object3D) {
   root.traverse((object) => {
     if (!(object instanceof THREE.Mesh || object instanceof THREE.Points)) return;
-    object.geometry?.dispose();
+    if (!object.geometry?.userData.sharedAsset) object.geometry?.dispose();
     const materials = Array.isArray(object.material)
       ? object.material
       : [object.material];
-    for (const material of materials) material.dispose();
+    for (const material of materials) {
+      if (!material.userData.sharedAsset) material.dispose();
+    }
   });
 }
 
@@ -135,7 +259,17 @@ export class GloamCoastEngine {
   private readonly animalMeshes = new Map<string, THREE.Group>();
   private readonly enemyMeshes = new Map<string, THREE.Group>();
   private readonly vehicleMeshes = new Map<string, THREE.Group>();
+  private readonly visualGroundCache = new WeakMap<
+    THREE.Object3D,
+    { region: RegionId; x: number; z: number; height: number }
+  >();
   private readonly raycaster = new THREE.Raycaster();
+  private readonly combatRaycaster = new THREE.Raycaster();
+  private readonly visibleCollisionMeshes: THREE.Object3D[] = [];
+  private readonly cameraHits: THREE.Intersection[] = [];
+  private readonly combatHits: THREE.Intersection[] = [];
+  private readonly combatOrigin = new THREE.Vector3();
+  private readonly combatTarget = new THREE.Vector3();
   private readonly characterMotor: CharacterMotor;
 
   private rapier: RapierModule | null = null;
@@ -147,16 +281,28 @@ export class GloamCoastEngine {
 
   private fixedAccumulator = 0;
   private readonly fixedStep = 1 / 60;
+  private previousPlayerPosition: Vec3State = { x: 0, y: 0, z: 0 };
+  private previousPlayerYaw = 0;
+  private readonly previousVehicleTransforms = new Map<
+    string,
+    TransformSnapshot
+  >();
+  private readonly renderedPlayerPosition = new THREE.Vector3();
+  private renderedPlayerYaw = 0;
+  private motorTravelMode: TravelMode = "foot";
   private yaw = 0;
   private pitch = -0.22;
-  private cameraDistance = 9.4;
+  private cameraDistance = 8.2;
   private pointerDown = false;
   private rightPointerDown = false;
   private lastPointerX = 0;
   private lastPointerY = 0;
+  private cameraProbeElapsed = 0;
+  private cachedObstructionDistance = Number.POSITIVE_INFINITY;
   private inputBlocked = false;
   private destroyed = false;
   private recovering = false;
+  private animationLoopActive = false;
   private attackAnimation = 0;
   private locomotion = 0;
   private frameSamples: number[] = [];
@@ -165,16 +311,23 @@ export class GloamCoastEngine {
   private saveElapsed = 0;
   private cinematicTour = false;
   private tourElapsed = 0;
+  private tourShotIndex = -1;
+  private tourPrewarmedShotIndex = -1;
   private idleElapsed = 0;
   private lastInputAt = performance.now();
+  private nativeSaveWrite: Promise<void> = Promise.resolve();
 
   private constructor(canvas: HTMLCanvasElement, callbacks: EngineCallbacks) {
     this.canvas = canvas;
     this.callbacks = callbacks;
-    const preferences =
-      typeof localStorage === "undefined"
-        ? { preset: "auto" as QualityPreset }
-        : migrateLegacyPreferences(localStorage.getItem(LEGACY_PREFERENCES_KEY));
+    const storage = getBrowserStorage();
+    let storedPreferences: string | null = null;
+    try {
+      storedPreferences = storage?.getItem(LEGACY_PREFERENCES_KEY) ?? null;
+    } catch {
+      // Storage can be exposed but unreadable in privacy-restricted contexts.
+    }
+    const preferences = migrateLegacyPreferences(storedPreferences);
     this.quality = createQualitySettings(preferences.preset);
     this.world = buildGloamWorld();
     this.scene.add(
@@ -191,6 +344,14 @@ export class GloamCoastEngine {
       this.simulation.state.player,
       (position, desired) => this.resolveCharacterMovement(position, desired),
     );
+    this.simulation.setAttackLineOfSight((origin, target) =>
+      this.hasCombatLineOfSight(origin, target),
+    );
+    this.simulation.setEnemyMovementResolver(
+      (region, position, desired) =>
+        this.resolveEnemyMovement(region, position, desired),
+    );
+    this.resetRenderInterpolation();
   }
 
   static async create(canvas: HTMLCanvasElement, callbacks: EngineCallbacks) {
@@ -207,6 +368,7 @@ export class GloamCoastEngine {
   private async initialize() {
     try {
       this.timer.connect(document);
+      await this.hydrateNativeSave();
       const [backend] = await Promise.all([
         this.initializeRenderer(false),
         this.initializePhysics(this.simulation.state.region),
@@ -214,6 +376,13 @@ export class GloamCoastEngine {
       this.performance.backend = backend;
       this.performance.rendererState = "ready";
       this.lifecycle = "ready";
+      await this.loadAuthoredLandmarks();
+      this.world.prewarmLandmarkCells();
+      const initialCells = this.world.warmDestination(
+        this.simulation.state.player,
+        this.quality,
+      );
+      this.simulation.setActiveCells([...initialCells]);
       this.world.update(
         0,
         0,
@@ -223,12 +392,12 @@ export class GloamCoastEngine {
         this.simulation.state.dayTime,
         false,
       );
-      await this.loadAuthoredLandmarks();
       this.input.attach(window);
       this.attachEvents();
       this.applyEnvironment();
       this.resize();
-      this.renderer.setAnimationLoop(this.animate);
+      this.snapCameraToPlayer();
+      this.resumeAnimationLoop();
       this.callbacks.onReady(backend);
       this.emitSnapshot(true);
     } catch (error) {
@@ -266,7 +435,7 @@ export class GloamCoastEngine {
     this.renderer = renderer;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.12;
+    renderer.toneMappingExposure = 1.28;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.setClearColor(0x17242c, 1);
@@ -355,7 +524,7 @@ export class GloamCoastEngine {
     this.recovering = true;
     this.lifecycle = "recovering";
     this.performance.rendererState = "recovering";
-    this.renderer?.setAnimationLoop(null);
+    this.suspendAnimationLoop();
     try {
       this.renderer?.dispose();
       const backend = await this.initializeRenderer(true);
@@ -363,7 +532,7 @@ export class GloamCoastEngine {
       this.lifecycle = "ready";
       this.performance.rendererState = "ready";
       this.resize();
-      this.renderer.setAnimationLoop(this.animate);
+      this.resumeAnimationLoop();
       this.callbacks.onErrorClear();
       this.callbacks.onNotice(
         `GLOAM-RECOVERED: ${reason}. Rendering was recreated with ${backend}; campaign state was preserved.`,
@@ -403,8 +572,8 @@ export class GloamCoastEngine {
     this.physicsWorld = world;
     this.physicsRegion = region;
     if (region === "gloam-coast") {
-      const rows = 38;
-      const columns = 50;
+      const rows = 96;
+      const columns = 128;
       const vertexRows = rows + 1;
       const vertexColumns = columns + 1;
       const heights = new Float32Array(vertexRows * vertexColumns);
@@ -471,9 +640,21 @@ export class GloamCoastEngine {
     this.physicsController = controller;
   }
 
+  private teleportPhysicsBody(position: Vec3State, region: RegionId) {
+    if (this.physicsRegion !== region) {
+      this.resetPhysics(region);
+      return;
+    }
+    // Same-region fast travel must retain the Rapier world and its terrain.
+    // Repositioning the existing kinematic body avoids rebuilding the full
+    // overworld heightfield during city and QA travel.
+    this.physicsBody?.setTranslation(position, true);
+    this.physicsBody?.setNextKinematicTranslation(position);
+  }
+
   private resolveCharacterMovement(position: Vec3State, desired: Vec3State) {
     const region = this.simulation.state.region;
-    const manual = this.world.resolveMovement(region, position, desired);
+    const manual = this.resolveWorldMovement(region, position, desired);
     if (
       !this.physicsWorld ||
       !this.physicsBody ||
@@ -492,16 +673,202 @@ export class GloamCoastEngine {
       const movement = this.physicsController.computedMovement();
       const grounded =
         this.physicsController.computedGrounded() || manual.grounded;
+      const requestedHorizontal = Math.hypot(
+        manual.movement.x,
+        manual.movement.z,
+      );
+      const resolvedHorizontal = Math.hypot(movement.x, movement.z);
+      const terrainMismatch =
+        region === "gloam-coast" &&
+        manual.grounded &&
+        !manual.hitWall &&
+        requestedHorizontal > 1e-4 &&
+        manual.movement.y <= requestedHorizontal * 1.1 + 0.08 &&
+        resolvedHorizontal < requestedHorizontal * 0.7;
+      const resolvedX = terrainMismatch ? manual.movement.x : movement.x;
+      const resolvedZ = terrainMismatch ? manual.movement.z : movement.z;
+      const exactFloorDelta =
+        this.world.heightAt(
+          region,
+          position.x + resolvedX,
+          position.z + resolvedZ,
+        ) - position.y;
+      const followExactFloor =
+        manual.grounded ||
+        (grounded &&
+          desired.y <= 0 &&
+          Math.abs(exactFloorDelta) <= 0.45);
       return {
-        movement: { x: movement.x, y: movement.y, z: movement.z },
+        movement: {
+          x: resolvedX,
+          y: followExactFloor ? exactFloorDelta : movement.y,
+          z: resolvedZ,
+        },
         grounded,
         hitWall:
           manual.hitWall ||
-          this.physicsController.numComputedCollisions() > (grounded ? 1 : 0),
+          (!terrainMismatch &&
+            requestedHorizontal > 1e-4 &&
+            resolvedHorizontal < requestedHorizontal * 0.3),
       };
     } catch {
       return manual;
     }
+  }
+
+  private resolveWorldMovement(
+    region: RegionId,
+    position: Vec3State,
+    desired: Vec3State,
+  ) {
+    const direct = this.world.resolveMovement(region, position, desired);
+    if (
+      !direct.hitWall ||
+      Math.abs(desired.x) < 1e-6 ||
+      Math.abs(desired.z) < 1e-6
+    ) {
+      return direct;
+    }
+
+    const xOnly = this.world.resolveMovement(region, position, {
+      x: desired.x,
+      y: desired.y,
+      z: 0,
+    });
+    const zOnly = this.world.resolveMovement(region, position, {
+      x: 0,
+      y: desired.y,
+      z: desired.z,
+    });
+    const candidates = [direct, xOnly, zOnly];
+    return candidates.reduce((best, candidate) => {
+      const bestDistance = Math.hypot(best.movement.x, best.movement.z);
+      const candidateDistance = Math.hypot(
+        candidate.movement.x,
+        candidate.movement.z,
+      );
+      return candidateDistance > bestDistance ? candidate : best;
+    });
+  }
+
+  private resolveVehicleMovement(position: Vec3State, desired: Vec3State) {
+    const region: RegionId = "gloam-coast";
+    const resolved = this.resolveWorldMovement(region, position, desired);
+    const nextX = position.x + resolved.movement.x;
+    const nextZ = position.z + resolved.movement.z;
+    const floorDelta =
+      this.world.heightAt(region, nextX, nextZ) - position.y;
+    const horizontalDistance = Math.hypot(
+      resolved.movement.x,
+      resolved.movement.z,
+    );
+    if (
+      floorDelta > 0.45 &&
+      floorDelta > horizontalDistance * 1.1 + 0.08
+    ) {
+      return {
+        movement: {
+          x: 0,
+          y:
+            this.world.heightAt(region, position.x, position.z) -
+            position.y,
+          z: 0,
+        },
+        grounded: true,
+        hitWall: true,
+      };
+    }
+    return {
+      movement: {
+        x: resolved.movement.x,
+        y: floorDelta,
+        z: resolved.movement.z,
+      },
+      grounded: true,
+      hitWall: resolved.hitWall,
+    };
+  }
+
+  private resolveEnemyMovement(
+    region: RegionId,
+    position: Vec3State,
+    desired: Vec3State,
+  ) {
+    if (region !== this.simulation.state.region) {
+      return {
+        movement: { x: 0, y: 0, z: 0 },
+        grounded: true,
+        hitWall: true,
+      };
+    }
+    const resolved = this.resolveCharacterMovement(position, desired);
+    this.physicsBody?.setTranslation(this.simulation.state.player, true);
+    return resolved;
+  }
+
+  private capturePreviousTransforms() {
+    const state = this.simulation.state;
+    this.previousPlayerPosition = copyPosition(state.player);
+    this.previousPlayerYaw = state.playerYaw;
+    this.previousVehicleTransforms.clear();
+    for (const vehicle of state.vehicles) {
+      this.previousVehicleTransforms.set(vehicle.id, {
+        position: copyPosition(vehicle.position),
+        yaw: vehicle.yaw,
+      });
+    }
+  }
+
+  private resetRenderInterpolation() {
+    this.capturePreviousTransforms();
+    const state = this.simulation.state;
+    this.renderedPlayerPosition.set(
+      state.player.x,
+      state.player.y,
+      state.player.z,
+    );
+    this.renderedPlayerYaw = state.playerYaw;
+  }
+
+  private synchronizeCharacterMotorForTravelMode() {
+    const state = this.simulation.state;
+    if (this.motorTravelMode === state.travelMode) return;
+    this.characterMotor.teleport(state.player);
+    this.motorTravelMode = state.travelMode;
+  }
+
+  private snapCameraToPlayer() {
+    const state = this.simulation.state;
+    this.renderedPlayerPosition.set(
+      state.player.x,
+      state.player.y,
+      state.player.z,
+    );
+    const targetHeight =
+      state.travelMode === "horse"
+        ? 2.4
+        : state.travelMode === "boat"
+          ? 1.9
+          : 1.6;
+    const distance =
+      state.travelMode === "boat"
+        ? 15
+        : state.travelMode === "horse"
+          ? 12
+          : this.cameraDistance;
+    tmpTarget.set(
+      state.player.x,
+      state.player.y + targetHeight,
+      state.player.z,
+    );
+    this.camera.position.set(
+      tmpTarget.x + Math.sin(this.yaw) * Math.cos(this.pitch) * distance,
+      tmpTarget.y + 2.1 - Math.sin(this.pitch) * distance,
+      tmpTarget.z + Math.cos(this.yaw) * Math.cos(this.pitch) * distance,
+    );
+    this.camera.lookAt(tmpTarget);
+    this.cachedObstructionDistance = Number.POSITIVE_INFINITY;
+    this.cameraProbeElapsed = 0;
   }
 
   private buildPopulationVisuals() {
@@ -522,9 +889,9 @@ export class GloamCoastEngine {
       if (vehicle.mode === "horse") {
         const rider = buildKnightCharacter();
         rider.name = "mounted-knight";
-        rider.scale.setScalar(0.92);
-        rider.position.set(0, 1.45, 0.12);
-        rider.rotation.x = -0.08;
+        rider.scale.setScalar(0.84);
+        rider.position.set(0, 1.68, 0.18);
+        rider.rotation.x = -0.14;
         visual.add(rider);
       }
     }
@@ -538,6 +905,10 @@ export class GloamCoastEngine {
       ["keep", keepAssetUrl],
       ["port", portAssetUrl],
       ["dungeon", dungeonAssetUrl],
+      ["village", villageAssetUrl],
+      ["guild", guildHallAssetUrl],
+      ["market", marketAssetUrl],
+      ["lake", lakeAssetUrl],
     ] as const;
     const results = await Promise.allSettled(
       assets.map(async ([kind, path]) => {
@@ -557,14 +928,23 @@ export class GloamCoastEngine {
 
   beginCampaign() {
     this.input.reset();
-    const save =
-      typeof localStorage === "undefined" ? null : loadSavedGame(localStorage);
+    const storage = getBrowserStorage();
+    const save = storage ? loadSavedGame(storage) : null;
     if (save) this.simulation.restore(save);
     else this.simulation.begin();
-    this.characterMotor.teleport(this.simulation.state.player);
-    if (this.physicsRegion !== this.simulation.state.region) {
-      this.resetPhysics(this.simulation.state.region);
+    if (this.simulation.state.region === "gloam-coast") {
+      this.simulation.setActiveCells([
+        ...this.world.warmDestination(this.simulation.state.player, this.quality),
+      ]);
     }
+    this.characterMotor.teleport(this.simulation.state.player);
+    this.motorTravelMode = this.simulation.state.travelMode;
+    this.teleportPhysicsBody(
+      this.simulation.state.player,
+      this.simulation.state.region,
+    );
+    this.resetRenderInterpolation();
+    this.snapCameraToPlayer();
     this.cinematicTour = false;
     this.idleElapsed = 0;
     this.canvas.focus();
@@ -573,8 +953,14 @@ export class GloamCoastEngine {
 
   startNewCampaign() {
     this.simulation.resetCampaign();
+    this.simulation.setActiveCells([
+      ...this.world.warmDestination(this.simulation.state.player, this.quality),
+    ]);
     this.characterMotor.teleport(this.simulation.state.player);
-    this.resetPhysics("gloam-coast");
+    this.motorTravelMode = this.simulation.state.travelMode;
+    this.teleportPhysicsBody(this.simulation.state.player, "gloam-coast");
+    this.resetRenderInterpolation();
+    this.snapCameraToPlayer();
     this.cinematicTour = false;
     this.canvas.focus();
     this.persistSave();
@@ -591,6 +977,7 @@ export class GloamCoastEngine {
     } else if (phase === "paused") {
       this.simulation.setPhase("playing");
     }
+    this.resetRenderInterpolation();
     this.emitSnapshot(true);
   }
 
@@ -603,14 +990,18 @@ export class GloamCoastEngine {
     } else if (phase === "photo") {
       this.simulation.setPhase("playing");
     }
+    this.resetRenderInterpolation();
     this.emitSnapshot(true);
   }
 
   startCinematicTour() {
     this.cinematicTour = true;
     this.tourElapsed = 0;
+    this.tourShotIndex = -1;
+    this.tourPrewarmedShotIndex = -1;
     this.simulation.setPhase("cinematic");
     this.simulation.state.cinematicLabel = "A kingdom between bell and tide";
+    this.updateTour(0);
     this.emitSnapshot(true);
   }
 
@@ -620,6 +1011,13 @@ export class GloamCoastEngine {
     this.simulation.state = createInitialState();
     this.simulation.setPhase("menu");
     this.characterMotor.teleport(this.simulation.state.player);
+    this.motorTravelMode = this.simulation.state.travelMode;
+    this.teleportPhysicsBody(
+      this.simulation.state.player,
+      this.simulation.state.region,
+    );
+    this.resetRenderInterpolation();
+    this.snapCameraToPlayer();
     this.markInput();
     this.emitSnapshot(true);
   }
@@ -628,9 +1026,9 @@ export class GloamCoastEngine {
     this.startNewCampaign();
   }
 
-  setQuality(preset: QualityPreset) {
+  setQuality(preset: QualityPreset, persist = true) {
     this.quality = createQualitySettings(preset);
-    this.savePreferences();
+    if (persist) this.savePreferences();
     this.applyQuality();
     this.emitSnapshot(true);
   }
@@ -644,20 +1042,46 @@ export class GloamCoastEngine {
     this.emitSnapshot(true);
   }
 
+  purchaseFromVendor(vendorId: string, itemId: string) {
+    const result = this.simulation.purchaseFromVendor(vendorId, itemId);
+    if (result.purchased) this.persistSave();
+    this.emitSnapshot(true);
+    return result;
+  }
+
   travelToLocation(id: string) {
     const site = SETTLEMENTS.find((entry) => entry.id === id);
     if (!site) return;
+    const arrival =
+      site.id === "vesperhold"
+        ? { x: -60, z: 336 }
+        : {
+            x: site.position.x,
+            z: site.position.z + Math.min(80, site.radius * 0.55),
+          };
     this.simulation.setPhase("playing");
     this.simulation.state.region = "gloam-coast";
+    this.simulation.state.currentLocation = site.name;
     this.simulation.state.player = {
-      x: site.position.x,
-      y: this.world.heightAt("gloam-coast", site.position.x, site.position.z),
-      z: site.position.z + Math.min(80, site.radius * 0.55),
+      x: arrival.x,
+      y: this.world.heightAt("gloam-coast", arrival.x, arrival.z),
+      z: arrival.z,
     };
+    this.simulation.state.playerVelocity = { x: 0, y: 0, z: 0 };
     this.simulation.state.playerYaw = 0;
     this.simulation.state.travelMode = "foot";
+    for (const vehicle of this.simulation.state.vehicles) {
+      vehicle.mounted = false;
+    }
+    this.simulation.setActiveCells([
+      ...this.world.warmDestination(this.simulation.state.player, this.quality),
+    ]);
     this.characterMotor.teleport(this.simulation.state.player);
-    this.resetPhysics("gloam-coast");
+    this.motorTravelMode = this.simulation.state.travelMode;
+    this.teleportPhysicsBody(this.simulation.state.player, "gloam-coast");
+    this.resetRenderInterpolation();
+    this.applyEnvironment();
+    this.snapCameraToPlayer();
     this.emitSnapshot(true);
   }
 
@@ -668,7 +1092,7 @@ export class GloamCoastEngine {
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `dreamer-gloam-coast-${Date.now()}.png`;
+      link.download = `the-gloam-coast-${Date.now()}.png`;
       link.click();
       URL.revokeObjectURL(url);
     }, "image/png");
@@ -680,6 +1104,7 @@ export class GloamCoastEngine {
     this.pointerDown = false;
     this.rightPointerDown = false;
     this.simulation.setBlocking(false);
+    this.resetRenderInterpolation();
     if (blocked && document.pointerLockElement === this.canvas) {
       document.exitPointerLock();
     }
@@ -692,7 +1117,7 @@ export class GloamCoastEngine {
     this.lifecycle = "destroyed";
     this.performance.rendererState = "destroyed";
     if (shouldPersist) this.persistSave();
-    this.renderer?.setAnimationLoop(null);
+    this.suspendAnimationLoop();
     this.timer.dispose();
     this.detachEvents();
     this.input.detach();
@@ -757,12 +1182,12 @@ export class GloamCoastEngine {
         average,
         this.simulation.state.elapsed,
       );
-      if (nextQuality.renderScale !== this.quality.renderScale) {
+      if (nextQuality !== this.quality) {
         this.quality = nextQuality;
         this.applyQuality();
       }
     }
-    if (this.snapshotElapsed >= 0.12) {
+    if (this.snapshotElapsed >= 0.25) {
       this.emitSnapshot();
       this.snapshotElapsed = 0;
     }
@@ -772,8 +1197,37 @@ export class GloamCoastEngine {
     }
   };
 
+  private suspendAnimationLoop() {
+    if (!this.animationLoopActive) return;
+    this.renderer?.setAnimationLoop(null);
+    this.animationLoopActive = false;
+  }
+
+  private resumeAnimationLoop() {
+    if (
+      this.animationLoopActive ||
+      this.destroyed ||
+      this.lifecycle !== "ready" ||
+      document.hidden
+    ) {
+      return;
+    }
+    this.timer.reset();
+    this.fixedAccumulator = 0;
+    this.resetRenderInterpolation();
+    this.frameSamples.length = 0;
+    this.sampleElapsed = 0;
+    this.renderer.setAnimationLoop(this.animate);
+    this.animationLoopActive = true;
+  }
+
   private fixedUpdate(delta: number) {
     const state = this.simulation.state;
+    if (this.inputBlocked) {
+      this.input.reset();
+      this.resetRenderInterpolation();
+      return;
+    }
     if (this.input.consume("pause")) {
       this.togglePause();
       return;
@@ -786,33 +1240,49 @@ export class GloamCoastEngine {
       this.restart();
       return;
     }
-    if (this.inputBlocked || state.phase !== "playing") {
+    if (state.phase !== "playing") {
       this.input.reset();
+      this.resetRenderInterpolation();
       return;
     }
     if (this.physicsRegion !== state.region) {
       this.characterMotor.teleport(state.player);
+      this.motorTravelMode = state.travelMode;
       this.resetPhysics(state.region);
       this.applyEnvironment();
+      this.resetRenderInterpolation();
+      this.snapCameraToPlayer();
     }
+    this.synchronizeCharacterMotorForTravelMode();
 
+    this.capturePreviousTransforms();
     if (this.input.consume("interact")) {
       const before = state.region;
       this.simulation.interact();
       if (state.region !== before) {
         this.characterMotor.teleport(state.player);
+        this.motorTravelMode = state.travelMode;
         this.resetPhysics(state.region);
         this.applyEnvironment();
+        this.resetRenderInterpolation();
+        this.snapCameraToPlayer();
         this.persistSave();
       }
     }
     if (this.input.consume("vehicle")) this.simulation.toggleVehicle();
-    if (this.input.consume("attack") && this.simulation.requestAttack(false)) {
-      this.attackAnimation = 1;
+    if (this.input.consume("attack")) {
+      this.simulation.facePlayer(this.yaw);
+      if (this.simulation.requestAttack(false)) {
+        this.attackAnimation = 1;
+      }
     }
-    if (this.input.consume("block")) {
-      this.simulation.setBlocking(!this.rightPointerDown);
+    if (this.input.consume("heavyAttack")) {
+      this.simulation.facePlayer(this.yaw);
+      if (this.simulation.requestAttack(true)) {
+        this.attackAnimation = 1;
+      }
     }
+    this.synchronizeCharacterMotorForTravelMode();
     const dodge = this.input.consume("dodge");
 
     const horizontal =
@@ -850,6 +1320,7 @@ export class GloamCoastEngine {
       if (length > 0) {
         this.simulation.rotatePlayer(
           yawFromHeading(headingX, headingZ, state.playerYaw),
+          delta,
         );
       }
       this.locomotion +=
@@ -863,37 +1334,138 @@ export class GloamCoastEngine {
         this.input.isHeld("sprint") || this.input.isHeld("boost"),
         delta,
         (position, desired) =>
-          this.world.resolveMovement("gloam-coast", position, desired),
+          this.resolveVehicleMovement(position, desired),
       );
-      this.locomotion = length > 0 ? 1 : 0;
+      const speed = Math.hypot(
+        state.playerVelocity.x,
+        state.playerVelocity.z,
+      );
+      const speedScale = state.travelMode === "horse" ? 16.5 : 13;
+      this.locomotion +=
+        (THREE.MathUtils.clamp(speed / speedScale, 0, 1) - this.locomotion) *
+        (1 - Math.exp(-8 * delta));
     }
-    this.simulation.setBlocking(this.rightPointerDown);
+    this.simulation.setBlocking(
+      this.rightPointerDown || this.input.isHeld("block"),
+    );
     this.physicsBody?.setNextKinematicTranslation(state.player);
     this.physicsWorld?.step();
+    const beforeSimulationUpdate = copyPosition(state.player);
+    const beforeSimulationRegion = state.region;
     this.simulation.update(delta);
+    const teleported =
+      beforeSimulationRegion !== state.region ||
+      Math.hypot(
+        state.player.x - beforeSimulationUpdate.x,
+        state.player.y - beforeSimulationUpdate.y,
+        state.player.z - beforeSimulationUpdate.z,
+      ) > 5;
+    if (teleported) {
+      this.characterMotor.teleport(state.player);
+      this.motorTravelMode = state.travelMode;
+      if (state.region === "gloam-coast") {
+        this.simulation.setActiveCells([
+          ...this.world.warmDestination(state.player, this.quality),
+        ]);
+      }
+      this.teleportPhysicsBody(state.player, state.region);
+      this.applyEnvironment();
+      this.resetRenderInterpolation();
+      this.snapCameraToPlayer();
+    }
+    this.synchronizeCharacterMotorForTravelMode();
   }
 
   private updateTour(delta: number) {
-    this.tourElapsed = (this.tourElapsed + delta) % 90;
-    const tour = [
-      { name: "Vesperhold · Cathedral Ward", x: 0, z: 250 },
-      { name: "Greyhaven · Salt Piers", x: -760, z: 455 },
-      { name: "Dunmere · Fever Market", x: -300, z: -165 },
-      { name: "Saint Orla's Reach · Quarantine Chain", x: 760, z: 450 },
-      { name: "Blackthorn · Cliff Keep", x: 650, z: -470 },
-    ];
-    const segment = Math.floor(this.tourElapsed / 18) % tour.length;
-    const site = tour[segment];
-    this.simulation.state.cinematicLabel = site.name;
-    this.simulation.state.region = "gloam-coast";
-    this.simulation.state.player.x = site.x;
-    this.simulation.state.player.z = site.z;
-    this.simulation.state.player.y = this.world.heightAt("gloam-coast", site.x, site.z);
+    this.tourElapsed =
+      (this.tourElapsed + delta) % CINEMATIC_TOUR_DURATION_SECONDS;
+    const segment =
+      Math.floor(this.tourElapsed / CINEMATIC_TOUR_SHOT_SECONDS) %
+      CINEMATIC_TOUR_SHOTS.length;
+    const site = CINEMATIC_TOUR_SHOTS[segment];
+    if (segment !== this.tourShotIndex) {
+      this.tourShotIndex = segment;
+      this.tourPrewarmedShotIndex = -1;
+      this.world.warmDestination(
+        { x: site.x, y: 0, z: site.z },
+        this.quality,
+      );
+      this.simulation.state.cinematicLabel = site.name;
+      this.simulation.state.region = "gloam-coast";
+      this.simulation.state.player.x = site.x;
+      this.simulation.state.player.z = site.z;
+      this.simulation.state.player.y = this.world.heightAt(
+        "gloam-coast",
+        site.x,
+        site.z,
+      );
+      this.resetRenderInterpolation();
+    }
+
+    const local = this.tourElapsed % CINEMATIC_TOUR_SHOT_SECONDS;
+    if (local >= CINEMATIC_TOUR_SHOT_SECONDS - 4) {
+      const nextIndex = (segment + 1) % CINEMATIC_TOUR_SHOTS.length;
+      if (nextIndex !== this.tourPrewarmedShotIndex) {
+        const next = CINEMATIC_TOUR_SHOTS[nextIndex];
+        this.world.warmDestination(
+          { x: next.x, y: 0, z: next.z },
+          this.quality,
+        );
+        this.tourPrewarmedShotIndex = nextIndex;
+      }
+    }
+  }
+
+  private visualGroundHeight(
+    visual: THREE.Object3D,
+    region: RegionId,
+    x: number,
+    z: number,
+  ) {
+    const cached = this.visualGroundCache.get(visual);
+    if (
+      cached &&
+      cached.region === region &&
+      (cached.x - x) ** 2 + (cached.z - z) ** 2 < 0.16
+    ) {
+      return cached.height;
+    }
+    const height = this.world.heightAt(region, x, z);
+    this.visualGroundCache.set(visual, { region, x, z, height });
+    return height;
   }
 
   private updateVisuals(delta: number) {
     const state = this.simulation.state;
     const elapsed = state.elapsed + this.tourElapsed;
+    const interpolationAlpha = this.cinematicTour
+      ? 1
+      : THREE.MathUtils.clamp(
+          this.fixedAccumulator / this.fixedStep,
+          0,
+          1,
+        );
+    this.renderedPlayerPosition.set(
+      THREE.MathUtils.lerp(
+        this.previousPlayerPosition.x,
+        state.player.x,
+        interpolationAlpha,
+      ),
+      THREE.MathUtils.lerp(
+        this.previousPlayerPosition.y,
+        state.player.y,
+        interpolationAlpha,
+      ),
+      THREE.MathUtils.lerp(
+        this.previousPlayerPosition.z,
+        state.player.z,
+        interpolationAlpha,
+      ),
+    );
+    this.renderedPlayerYaw =
+      this.previousPlayerYaw +
+      shortestAngleDifference(this.previousPlayerYaw, state.playerYaw) *
+        interpolationAlpha;
     this.attackAnimation = Math.max(0, this.attackAnimation - delta * 2.4);
     const activeCells = this.world.update(
       delta,
@@ -904,32 +1476,59 @@ export class GloamCoastEngine {
       state.dayTime,
       state.weather === "rain" || state.weather === "storm",
     );
-    this.simulation.setActiveCells(activeCells);
+    if (activeCells) this.simulation.setActiveCells(activeCells);
 
     this.playerRoot.position.set(
-      state.player.x,
-      state.player.y - PLAYER_VISUAL_OFFSET,
-      state.player.z,
+      this.renderedPlayerPosition.x,
+      this.renderedPlayerPosition.y - PLAYER_VISUAL_OFFSET,
+      this.renderedPlayerPosition.z,
     );
-    this.playerRoot.rotation.y = state.playerYaw;
-    const mounted = state.travelMode === "horse";
+    this.playerRoot.rotation.y = this.renderedPlayerYaw;
+    const overworldVisible = state.region === "gloam-coast";
+    const mountedHorse =
+      overworldVisible &&
+      state.travelMode === "horse" &&
+      state.vehicles.some(
+        (vehicle) => vehicle.mode === "horse" && vehicle.mounted,
+      );
     this.playerRoot.visible =
-      !this.cinematicTour && (!mounted || state.region !== "gloam-coast");
+      !this.cinematicTour && !mountedHorse;
     if (state.travelMode === "boat") {
       this.playerRoot.visible = !this.cinematicTour;
       this.playerRoot.position.y += 0.45;
     }
-    animateKnight(this.knight, elapsed, this.locomotion, this.attackAnimation);
+    if (this.playerRoot.visible) {
+      animateKnight(this.knight, elapsed, this.locomotion, this.attackAnimation);
+    }
 
-    const overworldVisible = state.region === "gloam-coast";
+    const populationRange =
+      this.quality.preset === "ultra"
+        ? 420
+        : this.quality.preset === "high"
+          ? 300
+          : this.quality.preset === "auto"
+            ? 190
+            : 150;
+    const populationRangeSquared = populationRange * populationRange;
     for (const actor of state.actors) {
       const visual = this.actorMeshes.get(actor.id);
       if (!visual) continue;
-      visual.visible = overworldVisible && actor.active;
+      const dx = actor.position.x - state.player.x;
+      const dz = actor.position.z - state.player.z;
+      visual.visible =
+        overworldVisible &&
+        actor.active &&
+        dx * dx + dz * dz <= populationRangeSquared;
       if (!visual.visible) continue;
-      const height = this.world.heightAt("gloam-coast", actor.position.x, actor.position.z);
+      const height = this.visualGroundHeight(
+        visual,
+        "gloam-coast",
+        actor.position.x,
+        actor.position.z,
+      );
       visual.position.set(actor.position.x, height - PLAYER_VISUAL_OFFSET, actor.position.z);
       visual.rotation.y = actor.yaw;
+      animateNpc(visual, elapsed, actor.navigationState === "walking");
       if (actor.navigationState === "walking") {
         visual.position.y += Math.abs(Math.sin(elapsed * 5 + actor.yaw)) * 0.035;
       }
@@ -937,9 +1536,20 @@ export class GloamCoastEngine {
     for (const animal of state.animals) {
       const visual = this.animalMeshes.get(animal.id);
       if (!visual) continue;
-      visual.visible = overworldVisible && animal.active;
+      const dx = animal.position.x - state.player.x;
+      const dz = animal.position.z - state.player.z;
+      visual.visible =
+        overworldVisible &&
+        animal.active &&
+        dx * dx + dz * dz <= populationRangeSquared;
       if (!visual.visible) continue;
-      let height = this.world.heightAt("gloam-coast", animal.position.x, animal.position.z) - 1.05;
+      let height =
+        this.visualGroundHeight(
+          visual,
+          "gloam-coast",
+          animal.position.x,
+          animal.position.z,
+        ) - 1.05;
       if (animal.species === "gull") height += 7 + Math.sin(elapsed * 1.8 + animal.phase) * 2;
       visual.position.set(animal.position.x, height, animal.position.z);
       visual.rotation.y = animal.yaw;
@@ -953,29 +1563,71 @@ export class GloamCoastEngine {
       const visual = this.vehicleMeshes.get(vehicle.id);
       if (!visual) continue;
       visual.visible = overworldVisible;
-      visual.position.set(vehicle.position.x, vehicle.position.y, vehicle.position.z);
-      visual.rotation.y = vehicle.yaw;
+      const previous =
+        this.previousVehicleTransforms.get(vehicle.id) ??
+        ({ position: vehicle.position, yaw: vehicle.yaw } satisfies TransformSnapshot);
+      const renderX = THREE.MathUtils.lerp(
+        previous.position.x,
+        vehicle.position.x,
+        interpolationAlpha,
+      );
+      const renderY = THREE.MathUtils.lerp(
+        previous.position.y,
+        vehicle.position.y,
+        interpolationAlpha,
+      );
+      const renderZ = THREE.MathUtils.lerp(
+        previous.position.z,
+        vehicle.position.z,
+        interpolationAlpha,
+      );
+      visual.position.set(renderX, renderY, renderZ);
+      visual.rotation.y =
+        previous.yaw +
+        shortestAngleDifference(previous.yaw, vehicle.yaw) *
+          interpolationAlpha;
       if (vehicle.mode === "horse") {
+        const rider = visual.getObjectByName("mounted-knight");
+        const riderVisible =
+          overworldVisible &&
+          vehicle.mounted &&
+          state.travelMode === "horse";
+        if (rider instanceof THREE.Group) {
+          rider.visible = riderVisible;
+          if (riderVisible) {
+            const speed01 = THREE.MathUtils.clamp(
+              Math.hypot(vehicle.velocity.x, vehicle.velocity.z) / 16.5,
+              0,
+              1,
+            );
+            animateMountedKnight(rider, elapsed, speed01);
+          }
+        }
         visual.position.y =
-          this.world.heightAt("gloam-coast", vehicle.position.x, vehicle.position.z) - 1.05;
-        visual.position.y += Math.abs(Math.sin(elapsed * 5.5)) * (vehicle.mounted ? 0.08 : 0.015);
+          this.visualGroundHeight(visual, "gloam-coast", renderX, renderZ) - 1.05;
+        const speed01 = THREE.MathUtils.clamp(
+          Math.hypot(vehicle.velocity.x, vehicle.velocity.z) / 16.5,
+          0,
+          1,
+        );
+        animateHorse(visual, elapsed, speed01);
+        visual.position.y +=
+          Math.abs(Math.sin(elapsed * (3.8 + speed01 * 6))) *
+          (0.015 + speed01 * 0.065);
       } else {
         visual.position.y = 0.4 + Math.sin(elapsed * 1.7 + vehicle.position.x) * 0.08;
         visual.rotation.z = Math.sin(elapsed * 1.3) * 0.025;
       }
     }
-    const environment = this.world.environment(state.region);
-    if (this.quality.features.fog) {
-      this.scene.fog = new THREE.FogExp2(environment.fog, environment.fogDensity);
-    } else {
-      this.scene.fog = null;
-    }
-    this.scene.background = new THREE.Color(environment.sky);
-    this.renderer.toneMappingExposure =
-      this.quality.preset === "performance" ? 0.98 : state.region === "gloam-coast" ? 1.12 : 0.9;
   }
 
   private syncEnemyVisuals(elapsed: number) {
+    if (
+      this.simulation.state.enemies.length === 0 &&
+      this.enemyMeshes.size === 0
+    ) {
+      return;
+    }
     const activeIds = new Set(this.simulation.state.enemies.map((entry) => entry.id));
     for (const [id, visual] of this.enemyMeshes) {
       if (activeIds.has(id)) continue;
@@ -993,7 +1645,12 @@ export class GloamCoastEngine {
       visual.visible = enemy.active;
       visual.position.set(
         enemy.position.x,
-        this.world.heightAt(enemy.region, enemy.position.x, enemy.position.z) - PLAYER_VISUAL_OFFSET,
+        this.visualGroundHeight(
+          visual,
+          enemy.region,
+          enemy.position.x,
+          enemy.position.z,
+        ) - PLAYER_VISUAL_OFFSET,
         enemy.position.z,
       );
       visual.rotation.y = enemy.yaw;
@@ -1009,19 +1666,23 @@ export class GloamCoastEngine {
   private updateCamera(delta: number) {
     const state = this.simulation.state;
     const targetHeight =
-      state.travelMode === "horse" ? 2.4 : state.travelMode === "boat" ? 1.9 : 1.45;
+      state.travelMode === "horse" ? 2.4 : state.travelMode === "boat" ? 1.9 : 1.6;
     const target = tmpTarget.set(
-      state.player.x,
-      state.player.y + targetHeight,
-      state.player.z,
+      this.renderedPlayerPosition.x,
+      this.renderedPlayerPosition.y + targetHeight,
+      this.renderedPlayerPosition.z,
     );
     if (this.cinematicTour) {
-      const local = this.tourElapsed % 18;
-      const angle = local * 0.11 + Math.floor(this.tourElapsed / 18);
-      const radius = 52 + Math.sin(local * 0.21) * 12;
+      const shotIndex =
+        Math.floor(this.tourElapsed / CINEMATIC_TOUR_SHOT_SECONDS) %
+        CINEMATIC_TOUR_SHOTS.length;
+      const shot = CINEMATIC_TOUR_SHOTS[shotIndex];
+      const local = this.tourElapsed % CINEMATIC_TOUR_SHOT_SECONDS;
+      const angle = shot.orbitPhase + local * shot.orbitRate;
+      const radius = shot.cameraRadius + Math.sin(local * 0.21) * 7;
       this.camera.position.set(
         target.x + Math.sin(angle) * radius,
-        target.y + 18 + Math.sin(local * 0.18) * 6,
+        target.y + shot.cameraHeight + Math.sin(local * 0.18) * 4,
         target.z + Math.cos(angle) * radius,
       );
       this.camera.lookAt(target);
@@ -1035,7 +1696,21 @@ export class GloamCoastEngine {
       target.y + 2.1 - Math.sin(this.pitch) * distance,
       target.z + Math.cos(this.yaw) * Math.cos(this.pitch) * distance,
     );
-    const obstructionDistance = this.cameraObstructionDistance(target, tmpDesired);
+    this.cameraProbeElapsed += delta;
+    if (
+      this.cameraProbeElapsed >= 1 / 15 ||
+      !Number.isFinite(this.cachedObstructionDistance)
+    ) {
+      this.cachedObstructionDistance = this.cameraObstructionDistance(
+        target,
+        tmpDesired,
+      );
+      this.cameraProbeElapsed = 0;
+    }
+    const obstructionDistance = Math.min(
+      distance,
+      this.cachedObstructionDistance,
+    );
     if (obstructionDistance < distance) {
       tmpDirection.copy(tmpDesired).sub(target).normalize();
       tmpDesired.copy(target).addScaledVector(tmpDirection, Math.max(1.4, obstructionDistance - 0.5));
@@ -1054,12 +1729,67 @@ export class GloamCoastEngine {
     const distance = tmpDirection.length();
     if (distance <= 0.01) return distance;
     tmpDirection.normalize();
-    this.raycaster.set(target, tmpDirection);
-    this.raycaster.near = 0.2;
-    this.raycaster.far = distance;
-    const candidates = this.world.collisionMeshes.filter(actuallyVisible);
-    const hits = this.raycaster.intersectObjects(candidates, false);
-    return hits[0]?.distance ?? distance;
+    tmpCameraRight.crossVectors(tmpDirection, worldUp).normalize();
+    tmpCameraUp.crossVectors(tmpCameraRight, tmpDirection).normalize();
+    this.visibleCollisionMeshes.length = 0;
+    for (const candidate of this.world.collisionMeshesNear(
+      this.simulation.state.region,
+      this.simulation.state.player,
+    )) {
+      if (actuallyVisible(candidate)) {
+        this.visibleCollisionMeshes.push(candidate);
+      }
+    }
+    let nearest = distance;
+    // Five parallel probes approximate a 0.28 m camera sphere without
+    // allocating geometry or coupling the render camera to physics state.
+    for (const [horizontal, vertical] of CAMERA_PROBE_OFFSETS) {
+      tmpCameraProbeOrigin
+        .copy(target)
+        .addScaledVector(tmpCameraRight, horizontal)
+        .addScaledVector(tmpCameraUp, vertical);
+      this.raycaster.set(tmpCameraProbeOrigin, tmpDirection);
+      this.raycaster.near = 0.2;
+      this.raycaster.far = distance;
+      this.cameraHits.length = 0;
+      this.raycaster.intersectObjects(
+        this.visibleCollisionMeshes,
+        false,
+        this.cameraHits,
+      );
+      nearest = Math.min(nearest, this.cameraHits[0]?.distance ?? distance);
+    }
+    return nearest;
+  }
+
+  private hasCombatLineOfSight(origin: Vec3State, target: Vec3State) {
+    this.combatOrigin.set(origin.x, origin.y + 1.05, origin.z);
+    this.combatTarget.set(target.x, target.y + 1.05, target.z);
+    tmpDirection.copy(this.combatTarget).sub(this.combatOrigin);
+    const distance = tmpDirection.length();
+    if (distance <= 0.35) return true;
+
+    this.world.group.updateWorldMatrix(true, true);
+    this.visibleCollisionMeshes.length = 0;
+    for (const candidate of this.world.collisionMeshesNear(
+      this.simulation.state.region,
+      origin,
+    )) {
+      if (actuallyVisible(candidate)) {
+        this.visibleCollisionMeshes.push(candidate);
+      }
+    }
+    tmpDirection.normalize();
+    this.combatRaycaster.set(this.combatOrigin, tmpDirection);
+    this.combatRaycaster.near = 0.12;
+    this.combatRaycaster.far = Math.max(0.12, distance - 0.25);
+    this.combatHits.length = 0;
+    this.combatRaycaster.intersectObjects(
+      this.visibleCollisionMeshes,
+      false,
+      this.combatHits,
+    );
+    return this.combatHits.length === 0;
   }
 
   private renderFrame() {
@@ -1086,10 +1816,32 @@ export class GloamCoastEngine {
 
   private applyEnvironment() {
     const environment = this.world.environment(this.simulation.state.region);
-    this.scene.background = new THREE.Color(environment.sky);
-    this.scene.fog = this.quality.features.fog
-      ? new THREE.FogExp2(environment.fog, environment.fogDensity)
-      : null;
+    if (this.scene.background instanceof THREE.Color) {
+      this.scene.background.set(environment.sky);
+    } else {
+      this.scene.background = new THREE.Color(environment.sky);
+    }
+    if (this.quality.features.fog) {
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.color.set(environment.fog);
+        this.scene.fog.density = environment.fogDensity;
+      } else {
+        this.scene.fog = new THREE.FogExp2(
+          environment.fog,
+          environment.fogDensity,
+        );
+      }
+    } else {
+      this.scene.fog = null;
+    }
+    this.renderer.toneMappingExposure =
+      this.simulation.state.region !== "gloam-coast"
+        ? 0.94
+        : this.quality.preset === "performance"
+          ? 1.16
+          : this.quality.preset === "ultra"
+            ? 1.32
+            : 1.28;
   }
 
   private applyQuality() {
@@ -1098,6 +1850,7 @@ export class GloamCoastEngine {
       Math.min(window.devicePixelRatio || 1, this.quality.renderScale),
     );
     this.renderer.shadowMap.enabled = this.quality.shadowSize > 0;
+    this.world.setShadowQuality(this.quality.shadowSize);
     if (this.bloomNode) {
       this.bloomNode.strength.value = this.quality.features.bloom
         ? this.quality.preset === "ultra"
@@ -1136,22 +1889,24 @@ export class GloamCoastEngine {
   }
 
   private persistSave() {
+    const storage = getBrowserStorage();
     if (
-      typeof localStorage === "undefined" ||
+      !storage ||
       this.simulation.state.phase === "menu" ||
       this.simulation.state.phase === "cinematic"
     ) {
       return;
     }
     const state = this.simulation.state;
-    const save: SavedGameV2 = {
-      version: 2,
+    const save: SavedGameV3 = {
+      version: 3,
       savedAt: Date.now(),
       region: state.region,
       player: structuredClone(state.player),
       playerYaw: state.playerYaw,
       checkpoint: structuredClone(state.checkpoint),
       quest: structuredClone(state.quest),
+      progression: structuredClone(state.progression),
       discoveries: [...state.discoveries],
       vehicles: structuredClone(state.vehicles),
       health: state.health,
@@ -1163,13 +1918,49 @@ export class GloamCoastEngine {
         mouseSensitivity: 1,
       },
     };
-    saveGame(localStorage, save);
+    if (!saveGame(storage, save)) return;
+    const nativeBridge = window.__GLOAM_NATIVE__;
+    if (nativeBridge?.available) {
+      const contents = JSON.stringify(save);
+      this.nativeSaveWrite = this.nativeSaveWrite
+        .catch(() => undefined)
+        .then(() => nativeBridge.writeSavedGame("autosave", contents))
+        .catch((error) => {
+          const message = error instanceof Error ? error.message : String(error);
+          this.callbacks.onNotice(`GLOAM-SAVE-02: Native backup failed: ${message}`);
+        });
+    }
+  }
+
+  private async hydrateNativeSave() {
+    const nativeBridge = window.__GLOAM_NATIVE__;
+    const storage = getBrowserStorage();
+    if (!nativeBridge?.available || !storage) return;
+    try {
+      const contents = await nativeBridge.readSavedGame("autosave");
+      if (!contents) return;
+      const nativeSave = loadSavedGame({
+        getItem: (key: string) => (key === SAVE_KEY ? contents : null),
+      });
+      if (!nativeSave) {
+        this.callbacks.onNotice("GLOAM-SAVE-03: Native save was invalid; local checkpoint retained.");
+        return;
+      }
+      const localSave = loadSavedGame(storage);
+      if (!localSave || nativeSave.savedAt > localSave.savedAt) {
+        storage.setItem(SAVE_KEY, contents);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.callbacks.onNotice(`GLOAM-SAVE-04: Native save recovery unavailable: ${message}`);
+    }
   }
 
   private savePreferences() {
-    if (typeof localStorage === "undefined") return;
+    const storage = getBrowserStorage();
+    if (!storage) return;
     try {
-      localStorage.setItem(
+      storage.setItem(
         LEGACY_PREFERENCES_KEY,
         JSON.stringify({ preset: this.quality.preset }),
       );
@@ -1211,8 +2002,11 @@ export class GloamCoastEngine {
     this.lastPointerX = event.clientX;
     this.lastPointerY = event.clientY;
     this.markInput();
-    if (event.button === 0 && this.simulation.requestAttack(false)) {
-      this.attackAnimation = 1;
+    if (event.button === 0) {
+      this.simulation.facePlayer(this.yaw);
+      if (this.simulation.requestAttack(event.shiftKey)) {
+        this.attackAnimation = 1;
+      }
     }
     if (event.button === 2) {
       this.rightPointerDown = true;
@@ -1254,7 +2048,7 @@ export class GloamCoastEngine {
     if (this.destroyed) return;
     this.lifecycle = "lost";
     this.performance.rendererState = "lost";
-    this.renderer.setAnimationLoop(null);
+    this.suspendAnimationLoop();
     this.callbacks.onError(
       "GLOAM-GPU-01: Graphics context lost. Waiting for restoration; campaign simulation is preserved.",
     );
@@ -1267,11 +2061,57 @@ export class GloamCoastEngine {
 
   private onCanvasKeyDown = () => this.markInput();
 
+  private onWindowBlur = () => {
+    this.suspendAnimationLoop();
+    this.input.reset();
+    this.pointerDown = false;
+    this.rightPointerDown = false;
+    this.simulation.setBlocking(false);
+  };
+
+  private onWindowFocus = () => {
+    if (document.hidden) return;
+    this.lastInputAt = performance.now();
+    this.resumeAnimationLoop();
+  };
+
+  private onVisibilityChange = () => {
+    if (document.hidden) {
+      this.suspendAnimationLoop();
+      this.input.reset();
+      this.pointerDown = false;
+      this.rightPointerDown = false;
+      this.simulation.setBlocking(false);
+      return;
+    }
+    this.lastInputAt = performance.now();
+    this.resumeAnimationLoop();
+  };
+
+  private onPageHide = () => {
+    this.suspendAnimationLoop();
+    this.input.reset();
+    this.pointerDown = false;
+    this.rightPointerDown = false;
+    this.simulation.setBlocking(false);
+    this.persistSave();
+  };
+
+  private onPageShow = () => {
+    this.lastInputAt = performance.now();
+    this.resumeAnimationLoop();
+  };
+
   private attachEvents() {
     window.addEventListener("resize", this.resize);
     window.addEventListener("pointermove", this.onPointerMove);
     window.addEventListener("pointerup", this.onPointerUp);
     window.addEventListener("keydown", this.onCanvasKeyDown);
+    window.addEventListener("blur", this.onWindowBlur);
+    window.addEventListener("focus", this.onWindowFocus);
+    window.addEventListener("pagehide", this.onPageHide);
+    window.addEventListener("pageshow", this.onPageShow);
+    document.addEventListener("visibilitychange", this.onVisibilityChange);
     this.canvas.addEventListener("pointerdown", this.onPointerDown);
     this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
     this.canvas.addEventListener("contextmenu", this.onContextMenu);
@@ -1284,6 +2124,11 @@ export class GloamCoastEngine {
     window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerup", this.onPointerUp);
     window.removeEventListener("keydown", this.onCanvasKeyDown);
+    window.removeEventListener("blur", this.onWindowBlur);
+    window.removeEventListener("focus", this.onWindowFocus);
+    window.removeEventListener("pagehide", this.onPageHide);
+    window.removeEventListener("pageshow", this.onPageShow);
+    document.removeEventListener("visibilitychange", this.onVisibilityChange);
     this.canvas.removeEventListener("pointerdown", this.onPointerDown);
     this.canvas.removeEventListener("wheel", this.onWheel);
     this.canvas.removeEventListener("contextmenu", this.onContextMenu);

@@ -2,11 +2,16 @@ import type {
   ActorSpawnDefinition,
   AnimalSpawnDefinition,
   EnvironmentSettings,
+  GuildDefinition,
+  InventoryItem,
   LandmarkDefinition,
+  MissionDefinition,
+  PlayerProgression,
   QuestDefinition,
   RegionId,
   SettlementKind,
   Vec3State,
+  VendorDefinition,
   WorldCellManifest,
 } from "./types";
 
@@ -109,6 +114,63 @@ export const SETTLEMENTS: LandmarkDefinition[] = [
     radius: 130,
     description: "The royal quarantine anchorage, chained against the sea.",
   },
+  {
+    id: "bellcross",
+    name: "Bellcross",
+    kind: "village",
+    region: "gloam-coast",
+    position: { x: -145, y: 3, z: 72 },
+    radius: 74,
+    description: "A King's Road farming village gathered around a cracked pilgrim bell.",
+  },
+  {
+    id: "fenwatch",
+    name: "Fenwatch",
+    kind: "village",
+    region: "gloam-coast",
+    position: { x: -606, y: 2, z: -42 },
+    radius: 70,
+    description: "A reed-cutters' village keeping the Fen Causeway above black water.",
+  },
+  {
+    id: "rowanstead",
+    name: "Rowanstead",
+    kind: "village",
+    region: "gloam-coast",
+    position: { x: 395, y: 7, z: -190 },
+    radius: 76,
+    description: "A forest village of hunters, charcoal burners, and red rowan charms.",
+  },
+  {
+    id: "saltmere",
+    name: "Saltmere",
+    kind: "village",
+    region: "gloam-coast",
+    position: { x: -468, y: 3, z: 332 },
+    radius: 72,
+    description: "A lakeside exchange where inland barges meet the western salt carts.",
+  },
+];
+
+export const LAKES: LandmarkDefinition[] = [
+  {
+    id: "lake-saltmere",
+    name: "Lake Saltmere",
+    kind: "lake",
+    region: "gloam-coast",
+    position: { x: -520, y: 0, z: 252 },
+    radius: 96,
+    description: "A broad rain-fed lake linked to Greyhaven by the Saltmere Cut.",
+  },
+  {
+    id: "lake-rowan",
+    name: "Lake Rowan",
+    kind: "lake",
+    region: "gloam-coast",
+    position: { x: 312, y: 1, z: -118 },
+    radius: 78,
+    description: "A dark forest lake feeding Dunmere's eastern tributary.",
+  },
 ];
 
 export const DUNGEONS: LandmarkDefinition[] = [
@@ -204,6 +266,7 @@ export const ROADS: RoadDefinition[] = [
     points: [
       { x: 0, z: 340 },
       { x: -40, z: 165 },
+      { x: -145, z: 72 },
       { x: -170, z: 20 },
       { x: -300, z: -165 },
       { x: 50, z: -300 },
@@ -217,6 +280,7 @@ export const ROADS: RoadDefinition[] = [
     width: 8,
     points: [
       { x: -760, z: 455 },
+      { x: -468, z: 332 },
       { x: -500, z: 350 },
       { x: -240, z: 300 },
       { x: 0, z: 250 },
@@ -231,6 +295,7 @@ export const ROADS: RoadDefinition[] = [
     points: [
       { x: -760, z: 455 },
       { x: -660, z: 120 },
+      { x: -606, z: -42 },
       { x: -520, z: -180 },
       { x: -735, z: -430 },
       { x: -300, z: -165 },
@@ -243,6 +308,7 @@ export const ROADS: RoadDefinition[] = [
     points: [
       { x: 105, z: 65 },
       { x: 280, z: -75 },
+      { x: 395, z: -190 },
       { x: 465, z: -220 },
       { x: 650, z: -470 },
     ],
@@ -258,6 +324,7 @@ const npc = (
   z: number,
   dialogue: string[],
   questTarget?: string,
+  roamingRadius?: number,
 ): ActorSpawnDefinition => ({
   id,
   name,
@@ -266,6 +333,19 @@ const npc = (
   position: { x, y: 2, z },
   dialogue,
   questTarget,
+  scheduleProfile:
+    role === "clergy"
+      ? "devotional"
+      : role === "merchant" || role === "healer"
+        ? "market"
+        : role === "fisher" || role === "dockworker"
+          ? "harbor"
+          : role === "farmer"
+            ? "rural"
+            : role === "guard"
+              ? "watch"
+              : "civic",
+  roamingRadius: roamingRadius ?? (role === "guard" ? 22 : role === "farmer" ? 18 : 13),
 });
 
 export const NAMED_NPCS: ActorSpawnDefinition[] = [
@@ -293,6 +373,30 @@ export const NAMED_NPCS: ActorSpawnDefinition[] = [
   npc("smith-bara", "Bara Flint", "merchant", "blackthorn", 590, -430, ["Steel remembers every hand.", "The wardens stopped asking for edges."]),
   npc("eamon-grey", "Eamon Grey", "cult-suspect", "blackthorn", 705, -485, ["There is no cult. Only inheritance.", "The Prior wears the face we gave him."]),
   npc("warden-luc", "Warden Luc Fen", "guard", "blackthorn", 675, -405, ["North tower is empty.", "Vault keys never leave the reeve."]),
+  npc("pilgrim-ada", "Ada of the Low Road", "farmer", "vesperhold", -72, 292, ["The King's Road is whole, but it does not feel safe.", "I count the bells before every crossing."]),
+  npc("lamplighter-tovin", "Tovin Reed", "dockworker", "vesperhold", 66, 244, ["Vesperhold burns twice the oil it did last winter.", "A lit street is still a watched street."]),
+  npc("netmender-els", "Els Marrow", "fisher", "greyhaven", -842, 468, ["The nets come back warm from the western shoals.", "Bran knows more than he says."]),
+  npc("salt-runner-keir", "Keir Salt", "dockworker", "greyhaven", -686, 454, ["I can smell Dunmere before I see the causeway.", "Keep to the pale stones when the tide turns."]),
+  npc("apothecary-nia", "Nia Vale", "healer", "dunmere", -238, -112, ["The market coughs in three different rhythms.", "Fresh yarrow grows beyond the Hanging Oak."]),
+  npc("reed-cutter-hobb", "Hobb Fen", "farmer", "dunmere", -372, -225, ["Something walks beside us under the reeds.", "The causeway stones have shifted east again."]),
+  npc("signalman-caro", "Caro Venn", "guard", "saint-orlas-reach", 824, 430, ["Two lanterns mean plague. Three mean no survivors.", "The chain rises only on Captain Orla's word."]),
+  npc("ropewright-senn", "Senn Pike", "dockworker", "saint-orlas-reach", 700, 500, ["Royal rope, common hemp, same salt rot.", "Greyhaven still answers our night signals."]),
+  npc("stoneward-beric", "Beric Thorne", "guard", "blackthorn", 558, -482, ["The cliff path is older than the fortress.", "Do not stand beneath the western murder holes."]),
+  npc("charcoal-wife-mara", "Mara Flint", "merchant", "blackthorn", 706, -418, ["Blackthorn buys charcoal by the grave-cart.", "The smithy fires have not cooled in nine days."]),
+  npc("registrar-elowen", "Registrar Elowen", "guard", "vesperhold", 24, 205, ["The Lantern Company records every road that fails the living.", "Take the ash badge and read the tracks at Bellcross."], "lantern-bellcross-tracks", 12),
+  npc("factor-sera", "Factor Sera Vane", "merchant", "greyhaven", -776, 438, ["The Salt Ledger pays for goods delivered, not excuses offered.", "Carry this sealed tally to Saltmere before the evening bell."], "salt-ledger-delivery", 11),
+  npc("reeve-halwen", "Reeve Halwen", "farmer", "bellcross", -151, 82, ["Something heavy crossed the barley without bending it.", "Elowen's ash badge still means help here."], undefined, 18),
+  npc("ostler-pell", "Ostler Pell", "farmer", "bellcross", -112, 58, ["Ember is taller than the local ponies, but gentler too.", "The north paddock gate sticks after rain."], undefined, 20),
+  npc("miller-anwen", "Anwen Brice", "merchant", "bellcross", -174, 51, ["Bellcross flour reaches every inn on the King's Road.", "I trade fairly while the bell is watching."], undefined, 12),
+  npc("watcher-cael", "Cael of the Reeds", "guard", "fenwatch", -596, -32, ["Step only where the causeway stones show white.", "The fen moves when the rain is hardest."], undefined, 24),
+  npc("reedwife-tamsin", "Tamsin Fen", "farmer", "fenwatch", -632, -56, ["We weave dry roofs from a drowning field.", "Wolves hunt the ridge, never the water."], undefined, 18),
+  npc("healer-sive", "Sive Marr", "healer", "fenwatch", -575, -68, ["Fen mint cools a fever if you catch it before dusk.", "Dunmere sends more empty bottles each week."], undefined, 11),
+  npc("ranger-orie", "Orie Rowan", "guard", "rowanstead", 384, -181, ["Keep the red ribbons on your left and the lake on your right.", "A frightened deer can tell you where the hunters are not."], undefined, 26),
+  npc("charburner-joss", "Joss Ember", "farmer", "rowanstead", 420, -209, ["Good charcoal rings when struck.", "Blackthorn buys the poor sort by the wagon."], undefined, 18),
+  npc("kennel-maeve", "Maeve Rowan", "healer", "rowanstead", 365, -218, ["The hounds know every safe forest trail.", "Bring injured animals here before the cold sets in."], undefined, 14),
+  npc("ledger-owen", "Owen Mere", "merchant", "saltmere", -454, 326, ["Every crate earns two records: one for the guild and one for the lake.", "Factor Sera's seal is accepted here."], "salt-ledger-delivery", 12),
+  npc("bargeman-rulf", "Rulf Calder", "dockworker", "saltmere", -498, 349, ["The cut is shallow, but a flat barge can reach Greyhaven.", "Lake fog hides sound before it hides shore."], undefined, 18),
+  npc("innkeeper-eira", "Eira Moss", "merchant", "saltmere", -440, 358, ["The Mere Lantern has beds, stew, and no questions before dawn.", "Guild couriers drink the first cup free."], undefined, 10),
 ];
 
 const animal = (
@@ -323,7 +427,157 @@ export const ANIMAL_SPAWNS: AnimalSpawnDefinition[] = [
   animal("coast-gulls-west", "gull", "flock", -760, 520, 12),
   animal("coast-gulls-east", "gull", "flock", 760, 520, 12),
   animal("dungeon-rats", "rat", "ambient", 105, 65, 8),
+  animal("bellcross-horses", "horse", "domestic", -118, 93, 4),
+  animal("bellcross-chickens", "chicken", "domestic", -175, 88, 9),
+  animal("fenwatch-dogs", "dog", "domestic", -590, -20, 3),
+  animal("rowanstead-deer", "deer", "flee", 445, -160, 7),
+  animal("rowanstead-dogs", "dog", "domestic", 382, -224, 3),
+  animal("saltmere-gulls", "gull", "flock", -520, 278, 8),
 ];
+
+export const INVENTORY_ITEMS: InventoryItem[] = [
+  {
+    id: "healing-draught",
+    name: "Healing Draught",
+    description: "A bitter coastal tonic that restores health.",
+    category: "consumable",
+    maxStack: 6,
+    value: 42,
+  },
+  {
+    id: "lamp-oil",
+    name: "Lantern Oil",
+    description: "Clean-burning oil issued to Lantern Company field agents.",
+    category: "material",
+    maxStack: 12,
+    value: 18,
+  },
+  {
+    id: "tempered-iron",
+    name: "Tempered Iron",
+    description: "A smithing billet suitable for equipment upgrades.",
+    category: "material",
+    maxStack: 20,
+    value: 65,
+  },
+  {
+    id: "sealed-salt-tally",
+    name: "Sealed Salt Tally",
+    description: "A Greyhaven delivery record bearing the Salt Ledger seal.",
+    category: "quest",
+    maxStack: 1,
+    value: 0,
+  },
+];
+
+export const GUILDS: GuildDefinition[] = [
+  {
+    id: "lantern-company",
+    name: "The Lantern Company",
+    description: "Roadwardens and investigators who take contracts beyond the city lamps.",
+    ranks: ["ash", "iron", "silver", "gilt"],
+    starterMissionId: "lantern-bellcross-tracks",
+    headquarters: "vesperhold",
+  },
+  {
+    id: "salt-ledger",
+    name: "The Salt Ledger",
+    description: "A coastwide merchant compact securing cargo, couriers, and honest measures.",
+    ranks: ["licensed", "favored"],
+    starterMissionId: "salt-ledger-delivery",
+    headquarters: "greyhaven",
+  },
+];
+
+export const GUILD_MISSIONS: MissionDefinition[] = [
+  {
+    id: "lantern-bellcross-tracks",
+    guildId: "lantern-company",
+    title: "Tracks Beyond the Bell",
+    description: "Take Elowen's field brief, then inspect the strange tracks at Bellcross.",
+    prerequisites: [],
+    objectives: [
+      { id: "brief-elowen", label: "Take Registrar Elowen's field brief", targetId: "registrar-elowen", region: "gloam-coast", position: { x: 24, y: 2, z: 205 }, radius: 7 },
+      { id: "inspect-bellcross-tracks", label: "Inspect the tracks beside Bellcross's pilgrim bell", targetId: "bellcross", region: "gloam-coast", position: { x: -145, y: 3, z: 72 }, radius: 12 },
+    ],
+    reward: { currency: 90, reputation: 25, items: [{ itemId: "lamp-oil", quantity: 2 }] },
+  },
+  {
+    id: "salt-ledger-delivery",
+    guildId: "salt-ledger",
+    title: "A Tally for Saltmere",
+    description: "Collect Factor Sera's tally and deliver it to the Saltmere ledger post.",
+    prerequisites: [],
+    objectives: [
+      { id: "collect-salt-tally", label: "Collect the sealed tally from Factor Sera", targetId: "factor-sera", region: "gloam-coast", position: { x: -776, y: 2, z: 438 }, radius: 7 },
+      { id: "deliver-salt-tally", label: "Deliver the tally to Owen Mere in Saltmere", targetId: "ledger-owen", region: "gloam-coast", position: { x: -454, y: 2, z: 326 }, radius: 7 },
+    ],
+    reward: { currency: 120, reputation: 20, items: [{ itemId: "healing-draught", quantity: 1 }] },
+  },
+];
+
+export const VENDORS: VendorDefinition[] = [
+  {
+    id: "mira-vesperhold-provisions",
+    name: "Mira's Road Provisions",
+    actorId: "mira-vell",
+    settlementId: "vesperhold",
+    priceModifier: 1,
+    stock: [
+      { itemId: "healing-draught", quantity: 4, price: 48 },
+      { itemId: "lamp-oil", quantity: 8, price: 20 },
+    ],
+  },
+  {
+    id: "nell-greyhaven-outfitters",
+    name: "Cobb's Harbor Outfitters",
+    actorId: "nell-cobb",
+    settlementId: "greyhaven",
+    priceModifier: 1.05,
+    stock: [
+      { itemId: "healing-draught", quantity: 3, price: 52 },
+      { itemId: "tempered-iron", quantity: 3, price: 74 },
+    ],
+  },
+];
+
+export function createDefaultProgression(): PlayerProgression {
+  return {
+    currency: 75,
+    inventory: [{ itemId: "healing-draught", quantity: 2 }],
+    vendorStock: Object.fromEntries(
+      VENDORS.map((vendor) => [
+        vendor.id,
+        vendor.stock.map(({ itemId, quantity }) => ({ itemId, quantity })),
+      ]),
+    ),
+    guilds: {
+      "lantern-company": {
+        rank: "ash",
+        reputation: 0,
+        completedMissions: [],
+      },
+      "salt-ledger": {
+        rank: "licensed",
+        reputation: 0,
+        completedMissions: [],
+      },
+    },
+    missions: Object.fromEntries(
+      GUILD_MISSIONS.map((mission) => [
+        mission.id,
+        {
+          id: mission.id,
+          status: mission.prerequisites.length === 0 ? "active" : "locked",
+          completedObjectives: [],
+          rewarded: false,
+        },
+      ]),
+    ),
+    weaponTier: 1,
+    armorTier: 1,
+  };
+}
 
 export const MAIN_QUEST: QuestDefinition[] = [
   {
@@ -370,10 +624,43 @@ export const MAIN_QUEST: QuestDefinition[] = [
     reward: 800,
   },
   {
+    id: "bells-across-the-road",
+    title: "Bells Across the Road",
+    description: "Trace Dunmere's ash carts through Bellcross and the drowned Fen Causeway.",
+    prerequisites: ["dunmeres-fever"],
+    objectives: [
+      { id: "question-halwen", label: "Question Reeve Halwen at Bellcross", targetId: "reeve-halwen", region: "gloam-coast", position: { x: -151, y: 3, z: 82 }, radius: 8 },
+      { id: "warn-cael", label: "Warn Cael at Fenwatch", targetId: "watcher-cael", region: "gloam-coast", position: { x: -596, y: 2, z: -32 }, radius: 8 },
+    ],
+    reward: 850,
+  },
+  {
+    id: "the-rowan-water",
+    title: "The Rowan Water",
+    description: "Follow the unbent tracks into Rowanstead and inspect the lake feeding Dunmere.",
+    prerequisites: ["bells-across-the-road"],
+    objectives: [
+      { id: "consult-orie", label: "Consult Ranger Orie in Rowanstead", targetId: "ranger-orie", region: "gloam-coast", position: { x: 384, y: 7, z: -181 }, radius: 8 },
+      { id: "inspect-rowan-lake", label: "Inspect the black water at Lake Rowan", targetId: "lake-rowan", region: "gloam-coast", position: { x: 312, y: 1, z: -118 }, radius: 14 },
+    ],
+    reward: 950,
+  },
+  {
+    id: "saltmeres-reckoning",
+    title: "Saltmere's Reckoning",
+    description: "Match the lake cargo tallies against the quarantine ledger before sailing east.",
+    prerequisites: ["the-rowan-water"],
+    objectives: [
+      { id: "audit-owen", label: "Audit Owen Mere's lake ledger", targetId: "ledger-owen", region: "gloam-coast", position: { x: -454, y: 3, z: 326 }, radius: 8 },
+      { id: "inspect-saltmere-cut", label: "Inspect the Saltmere Cut", targetId: "lake-saltmere", region: "gloam-coast", position: { x: -520, y: 1, z: 252 }, radius: 16 },
+    ],
+    reward: 1000,
+  },
+  {
     id: "the-chain-at-orlas",
     title: "The Chain at Orla's",
     description: "Present Dunmere's findings at the naval quarantine port.",
-    prerequisites: ["dunmeres-fever"],
+    prerequisites: ["saltmeres-reckoning"],
     objectives: [
       { id: "report-to-orla", label: "Report to Captain Orla", targetId: "captain-orla", region: "gloam-coast", position: { x: 748, y: 2, z: 438 }, radius: 8 },
     ],
@@ -403,10 +690,14 @@ export const MAIN_QUEST: QuestDefinition[] = [
 ];
 
 export const WORLD_GRAPH: Record<string, string[]> = {
-  vesperhold: ["greyhaven", "dunmere", "saint-varra-ossuary", "saint-orlas-reach"],
-  greyhaven: ["vesperhold", "dunmere", "drowned-abbey"],
-  dunmere: ["vesperhold", "greyhaven", "blackthorn", "drowned-abbey"],
-  blackthorn: ["dunmere", "saint-orlas-reach", "blackthorn-plague-vault"],
+  vesperhold: ["bellcross", "saltmere", "saint-varra-ossuary", "saint-orlas-reach"],
+  bellcross: ["vesperhold", "dunmere"],
+  saltmere: ["vesperhold", "greyhaven"],
+  fenwatch: ["greyhaven", "dunmere", "drowned-abbey"],
+  rowanstead: ["dunmere", "blackthorn", "saint-varra-ossuary"],
+  greyhaven: ["saltmere", "fenwatch", "drowned-abbey"],
+  dunmere: ["bellcross", "fenwatch", "rowanstead", "drowned-abbey"],
+  blackthorn: ["rowanstead", "saint-orlas-reach", "blackthorn-plague-vault"],
   "saint-orlas-reach": ["vesperhold", "blackthorn"],
   "saint-varra-ossuary": ["vesperhold"],
   "drowned-abbey": ["greyhaven", "dunmere"],
@@ -414,15 +705,20 @@ export const WORLD_GRAPH: Record<string, string[]> = {
 };
 
 export const GLOAM_COAST_WORLD = {
-  title: "Dreamer: The Gloam Coast",
+  title: "The Gloam Coast",
   bounds: WORLD_BOUNDS,
   settlements: SETTLEMENTS,
   dungeons: DUNGEONS,
   discoveries: DISCOVERIES,
+  lakes: LAKES,
   roads: ROADS,
   actors: NAMED_NPCS,
   animals: ANIMAL_SPAWNS,
   quests: MAIN_QUEST,
+  guilds: GUILDS,
+  guildMissions: GUILD_MISSIONS,
+  vendors: VENDORS,
+  inventoryItems: INVENTORY_ITEMS,
   graph: WORLD_GRAPH,
 } as const;
 
@@ -478,7 +774,7 @@ export function buildCellManifest(
     };
   }
   const bounds = cellBounds(cellX, cellZ);
-  const landmarks = [...SETTLEMENTS, ...DUNGEONS, ...DISCOVERIES]
+  const landmarks = [...SETTLEMENTS, ...DUNGEONS, ...DISCOVERIES, ...LAKES]
     .filter((landmark) => inBounds(landmark.position, bounds))
     .map((landmark) => landmark.id);
   return {

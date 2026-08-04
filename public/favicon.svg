@@ -1,6 +1,22 @@
-<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-<path d="M22 19.2727C22 20.779 20.779 22 19.2727 22H14.7273C13.221 22 12 20.779 12 19.2727V12H19.2727C20.779 12 22 13.221 22 14.7273V19.2727Z" fill="#68C4FF"/>
-<path d="M20 2C21.1046 2 22 2.89543 22 4V7C22 8.10457 21.1046 9 20 9H17C15.8954 9 15 8.10457 15 7V4C15 2.89543 15.8954 2 17 2H20Z" fill="#0C79D8"/>
-<path d="M7 15C8.10457 15 9 15.8954 9 17V20C9 21.1046 8.10457 22 7 22H4C2.89543 22 2 21.1046 2 20V17C2 15.8954 2.89543 15 4 15H7Z" fill="#0C79D8"/>
-<path d="M12 12H4.72727C3.22104 12 2 10.779 2 9.27273V4.72727C2 3.22104 3.22104 2 4.72727 2H9.27273C10.779 2 12 3.22104 12 4.72727V12Z" fill="#2E9EFF"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="The Gloam Coast crest">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#152730"/>
+      <stop offset="1" stop-color="#081116"/>
+    </linearGradient>
+    <linearGradient id="steel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f0dfaf"/>
+      <stop offset="0.5" stop-color="#9fb3b4"/>
+      <stop offset="1" stop-color="#52666a"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#sky)"/>
+  <circle cx="43" cy="20" r="10" fill="#d5c38f" opacity=".9"/>
+  <path d="M4 47 18 32l9 8 9-17 11 14 13 10v13H4Z" fill="#17241f"/>
+  <path d="M3 49c9-3 16 3 25 0s18-3 33 1v10H3Z" fill="#29484c"/>
+  <path d="M30 8h4l-1 34h-2Z" fill="url(#steel)"/>
+  <path d="m32 5 4 8h-8Z" fill="#e5d39d"/>
+  <path d="M23 40h18v4H23Z" rx="2" fill="#bb8d45"/>
+  <path d="M29 44h6v13l-3 3-3-3Z" fill="#5d3528"/>
+  <path d="M11 54c8-2 13 2 21 0s14-2 22 0" fill="none" stroke="#91bcc0" stroke-width="2" stroke-linecap="round"/>
 </svg>

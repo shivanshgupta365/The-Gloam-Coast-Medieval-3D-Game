@@ -20,9 +20,9 @@ const allFeatures = (
 export const QUALITY_PROFILES: Record<QualityPreset, GraphicsSettings> = {
   auto: {
     preset: "auto",
-    renderScale: 1,
-    shadowSize: 1024,
-    particleBudget: 520,
+    renderScale: 0.85,
+    shadowSize: 0,
+    particleBudget: 240,
     features: allFeatures({
       bloom: false,
       ambientDepth: false,
@@ -40,8 +40,8 @@ export const QUALITY_PROFILES: Record<QualityPreset, GraphicsSettings> = {
   high: {
     preset: "high",
     renderScale: 1,
-    shadowSize: 1536,
-    particleBudget: 720,
+    shadowSize: 1024,
+    particleBudget: 520,
     features: allFeatures({
       ambientDepth: false,
       depthOfField: false,
@@ -49,11 +49,13 @@ export const QUALITY_PROFILES: Record<QualityPreset, GraphicsSettings> = {
   },
   performance: {
     preset: "performance",
-    renderScale: 1,
-    shadowSize: 768,
-    particleBudget: 320,
+    renderScale: 0.72,
+    shadowSize: 0,
+    particleBudget: 120,
     features: allFeatures({
+      bloom: false,
       ambientDepth: false,
+      particles: false,
       reflections: false,
       depthOfField: false,
     }),
@@ -68,6 +70,18 @@ export function createQualitySettings(
     ...source,
     features: { ...source.features },
   };
+}
+
+export function shadowUpdateIntervalForPreset(preset: QualityPreset) {
+  if (preset === "ultra") return 0.125;
+  if (preset === "high") return 0.2;
+  return Number.POSITIVE_INFINITY;
+}
+
+export function shadowCasterCellRadiusForPreset(preset: QualityPreset) {
+  if (preset === "ultra") return 1.5;
+  if (preset === "high") return 0.75;
+  return 0;
 }
 
 export class AdaptiveQualityController {
@@ -95,21 +109,46 @@ export class AdaptiveQualityController {
 
     if (elapsed - this.lastChange < 2.5) return settings;
 
-    if (this.slowFrames > 45 && settings.renderScale > 0.82) {
+    if (
+      this.slowFrames >= 6 &&
+      (settings.renderScale > 0.65 ||
+        settings.shadowSize > 0 ||
+        settings.particleBudget > 120 ||
+        settings.features.bloom ||
+        settings.features.ambientDepth ||
+        settings.features.reflections)
+    ) {
       this.lastChange = elapsed;
       this.slowFrames = 0;
       return {
         ...settings,
-        renderScale: Math.max(0.82, settings.renderScale - 0.12),
+        renderScale: Math.max(0.65, settings.renderScale - 0.1),
+        shadowSize: 0,
+        particleBudget: Math.max(120, Math.floor(settings.particleBudget * 0.65)),
+        features: {
+          ...settings.features,
+          bloom: false,
+          ambientDepth: false,
+          reflections: false,
+          depthOfField: false,
+        },
       };
     }
 
-    if (this.fastFrames > 300 && settings.renderScale < 1.5) {
+    if (
+      this.fastFrames >= 12 &&
+      (settings.renderScale < 1 ||
+        settings.shadowSize < 768 ||
+        settings.particleBudget < 360)
+    ) {
       this.lastChange = elapsed;
       this.fastFrames = 0;
       return {
         ...settings,
-        renderScale: Math.min(1.5, settings.renderScale + 0.08),
+        renderScale: Math.min(1, settings.renderScale + 0.05),
+        shadowSize:
+          settings.renderScale >= 0.95 ? Math.min(768, settings.shadowSize + 256) : 0,
+        particleBudget: Math.min(360, settings.particleBudget + 40),
       };
     }
 

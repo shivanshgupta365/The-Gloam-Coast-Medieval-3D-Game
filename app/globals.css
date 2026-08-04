@@ -474,14 +474,14 @@ button {
   margin-bottom: 5px;
   color: var(--accent);
   font-family: var(--mono);
-  font-size: 8px;
+  font-size: 9px;
   letter-spacing: 0.17em;
   text-transform: uppercase;
 }
 
 .objective-card strong {
   max-width: 260px;
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 560;
   line-height: 1.35;
   letter-spacing: 0.025em;
@@ -523,14 +523,14 @@ button {
 .status-cluster small {
   color: rgba(255,255,255,0.46);
   font-family: var(--mono);
-  font-size: 7px;
+  font-size: 9px;
   letter-spacing: 0.09em;
   text-transform: uppercase;
 }
 
 .status-cluster b {
   font-family: var(--mono);
-  font-size: 8px;
+  font-size: 9px;
   font-weight: 500;
   text-align: right;
 }
@@ -564,7 +564,7 @@ button {
   border-top: 1px solid rgba(255,255,255,0.1);
   color: rgba(255,255,255,0.58);
   font-family: var(--mono);
-  font-size: 8px;
+  font-size: 9px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
@@ -617,7 +617,7 @@ button {
   backdrop-filter: blur(10px);
   color: rgba(247,249,255,0.86);
   font-family: var(--mono);
-  font-size: 9px;
+  font-size: 10px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
@@ -657,9 +657,9 @@ button {
   display: flex;
   align-items: center;
   gap: 13px;
-  color: rgba(255,255,255,0.43);
+  color: rgba(255,255,255,0.58);
   font-family: var(--mono);
-  font-size: 7px;
+  font-size: 9px;
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -683,7 +683,7 @@ kbd {
   box-shadow: inset 0 -2px 0 rgba(255,255,255,0.05);
   color: rgba(255,255,255,0.75);
   font-family: var(--mono);
-  font-size: 7px;
+  font-size: 9px;
 }
 
 .control-ribbon button {
@@ -692,7 +692,7 @@ kbd {
   border-bottom: 1px solid rgba(var(--accent-rgb),0.42);
   background: transparent;
   color: var(--accent);
-  font-size: 7px;
+  font-size: 9px;
   text-transform: uppercase;
   cursor: pointer;
 }
@@ -709,7 +709,7 @@ kbd {
   backdrop-filter: blur(12px);
   color: rgba(255,255,255,0.65);
   font-family: var(--mono);
-  font-size: 8px;
+  font-size: 9px;
   letter-spacing: 0.07em;
   text-transform: uppercase;
   cursor: pointer;
@@ -725,7 +725,7 @@ kbd {
   padding-left: 9px;
   border-left: 1px solid rgba(255,255,255,0.13);
   color: var(--accent);
-  font-size: 8px;
+  font-size: 9px;
 }
 
 .lab-icon {
@@ -766,7 +766,7 @@ kbd {
   margin-bottom: 5px;
   color: var(--accent);
   font-family: var(--mono);
-  font-size: 7px;
+  font-size: 9px;
   letter-spacing: 0.17em;
   text-transform: uppercase;
 }
@@ -815,14 +815,14 @@ kbd {
   margin-bottom: 5px;
   color: rgba(255,255,255,0.38);
   font-family: var(--mono);
-  font-size: 7px;
+  font-size: 9px;
   text-transform: uppercase;
 }
 
 .lab-metrics strong {
   color: var(--accent);
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
 }
 
@@ -859,7 +859,7 @@ kbd {
   padding: 8px 0;
   color: rgba(255,255,255,0.62);
   font-family: var(--mono);
-  font-size: 8px;
+  font-size: 9px;
   text-transform: uppercase;
 }
 
@@ -916,7 +916,7 @@ kbd {
   margin-bottom: 9px;
   color: rgba(255,255,255,0.34);
   font-family: var(--mono);
-  font-size: 7px;
+  font-size: 9px;
   letter-spacing: 0.11em;
   text-transform: uppercase;
 }
@@ -933,7 +933,7 @@ kbd {
   background: rgba(255,255,255,0.025);
   color: rgba(255,255,255,0.5);
   font-family: var(--mono);
-  font-size: 7px;
+  font-size: 9px;
   text-transform: uppercase;
   cursor: pointer;
 }
@@ -952,7 +952,7 @@ kbd {
   border-top: 1px solid var(--line);
   color: rgba(255,255,255,0.27);
   font-family: var(--mono);
-  font-size: 6px;
+  font-size: 8px;
   letter-spacing: 0.08em;
 }
 
@@ -978,13 +978,13 @@ kbd {
 .cinematic-strip small {
   color: var(--accent);
   font-family: var(--mono);
-  font-size: 7px;
+  font-size: 9px;
   letter-spacing: 0.16em;
 }
 
 .cinematic-strip strong {
   flex: 1;
-  font-size: 10px;
+  font-size: 12px;
   letter-spacing: 0.08em;
 }
 
@@ -995,7 +995,7 @@ kbd {
   background: transparent;
   color: rgba(255,255,255,0.65);
   font-family: var(--mono);
-  font-size: 7px;
+  font-size: 9px;
   text-transform: uppercase;
   cursor: pointer;
 }
@@ -1027,7 +1027,7 @@ kbd {
   margin-bottom: 3px;
   color: var(--accent);
   font-family: var(--mono);
-  font-size: 7px;
+  font-size: 9px;
   text-transform: uppercase;
 }
 
@@ -1225,6 +1225,448 @@ kbd {
   font-family: var(--mono);
   font-size: 8px;
   text-transform: uppercase;
+}
+
+.atlas-card {
+  width: min(940px, calc(100vw - 52px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  background: #0a0c0d;
+}
+
+.parchment-map {
+  position: relative;
+  height: min(64vh, 610px);
+  min-height: 420px;
+  margin: 18px;
+  overflow: hidden;
+  border: 1px solid rgba(64, 42, 22, 0.68);
+  background:
+    radial-gradient(circle at 30% 31%, rgba(205, 184, 132, 0.22), transparent 3%),
+    radial-gradient(circle at 66% 70%, rgba(75, 92, 65, 0.28), transparent 18%),
+    repeating-linear-gradient(7deg, transparent 0 18px, rgba(63, 46, 29, 0.07) 19px 20px),
+    linear-gradient(145deg, #8e805e, #c7b485 47%, #7c6e50);
+  box-shadow: inset 0 0 70px rgba(35, 22, 13, 0.66), 0 12px 50px rgba(0,0,0,0.38);
+}
+
+.map-coast {
+  position: absolute;
+  right: -8%;
+  bottom: -34%;
+  width: 118%;
+  height: 52%;
+  border-top: 3px double rgba(42, 58, 56, 0.7);
+  border-radius: 52% 37% 0 0;
+  background:
+    repeating-radial-gradient(ellipse at 50% 0, rgba(75, 104, 102, 0.42) 0 2px, transparent 3px 16px),
+    rgba(47, 77, 77, 0.32);
+  transform: rotate(-2deg);
+}
+
+.map-road {
+  position: absolute;
+  height: 3px;
+  border-top: 1px dashed rgba(62, 40, 22, 0.78);
+  border-bottom: 1px solid rgba(236, 209, 147, 0.26);
+  transform-origin: left center;
+}
+
+.king-road-map {
+  left: 24%;
+  top: 52%;
+  width: 57%;
+  transform: rotate(-19deg);
+}
+
+.salt-road-map {
+  left: 17%;
+  top: 70%;
+  width: 66%;
+  transform: rotate(8deg);
+}
+
+.map-marker,
+.map-player {
+  position: absolute;
+  z-index: 2;
+  transform: translate(-50%, -50%);
+}
+
+.map-marker {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  color: #2f2115;
+  font-family: var(--serif);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.map-marker i {
+  width: 10px;
+  height: 10px;
+  border: 2px solid #342315;
+  background: #baa36e;
+  transform: rotate(45deg);
+}
+
+.map-marker b {
+  padding: 2px 5px;
+  background: rgba(205, 185, 139, 0.62);
+  font-weight: 650;
+  letter-spacing: 0.03em;
+}
+
+.map-marker.current i {
+  background: #7e201b;
+  box-shadow: 0 0 0 4px rgba(103, 27, 22, 0.22);
+}
+
+.marker-port i {
+  border-radius: 50%;
+  background: #456c6e;
+}
+
+.marker-village i {
+  width: 8px;
+  height: 8px;
+  background: #767946;
+}
+
+.marker-dungeon i {
+  border-radius: 50% 50% 0 0;
+  background: #332728;
+}
+
+.marker-lake i {
+  width: 18px;
+  height: 7px;
+  border-radius: 50%;
+  border-color: #355b64;
+  background: #6d9191;
+  transform: none;
+}
+
+.legend-lake {
+  border-color: #74a1a5 !important;
+  border-radius: 50%;
+  transform: none !important;
+}
+
+.map-player {
+  z-index: 4;
+  color: #f6e3a9;
+  font-size: 18px;
+  filter: drop-shadow(0 0 5px #6a1e18);
+}
+
+.atlas-legend {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 0 18px 18px;
+  color: rgba(255,255,255,0.48);
+  font-family: var(--mono);
+  font-size: 8px;
+  text-transform: uppercase;
+}
+
+.atlas-legend span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.atlas-legend i {
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--accent);
+  transform: rotate(45deg);
+}
+
+.atlas-legend b {
+  margin-left: auto;
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.guild-card,
+.inventory-card {
+  width: min(820px, calc(100vw - 48px));
+}
+
+.guild-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 1px;
+  background: var(--line);
+}
+
+.guild-grid article {
+  position: relative;
+  min-height: 300px;
+  padding: 30px;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 80% 10%, rgba(var(--accent-rgb),0.16), transparent 38%),
+    #080c13;
+}
+
+.guild-grid article::after {
+  position: absolute;
+  right: -45px;
+  bottom: -75px;
+  width: 190px;
+  height: 190px;
+  border: 1px solid rgba(var(--accent-rgb),0.12);
+  transform: rotate(45deg);
+  content: "";
+}
+
+.guild-sigil {
+  display: grid;
+  width: 54px;
+  height: 54px;
+  margin-bottom: 38px;
+  place-items: center;
+  border: 1px solid rgba(var(--accent-rgb),0.44);
+  color: var(--accent);
+  font-size: 24px;
+  transform: rotate(45deg);
+}
+
+.guild-sigil::first-letter {
+  transform: rotate(-45deg);
+}
+
+.guild-grid small,
+.equipped-panel small {
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 8px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+.guild-grid h3 {
+  margin: 7px 0 10px;
+  font-family: var(--serif);
+  font-size: 27px;
+  font-weight: 400;
+}
+
+.guild-grid p {
+  min-height: 58px;
+  margin: 0;
+  color: rgba(255,255,255,0.52);
+  font-size: 11px;
+  line-height: 1.65;
+}
+
+.guild-grid footer {
+  display: grid;
+  gap: 5px;
+  margin-top: 22px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 8px;
+  text-transform: uppercase;
+}
+
+.guild-grid footer b {
+  color: var(--accent);
+}
+
+.guild-grid footer span {
+  color: rgba(255,255,255,0.38);
+}
+
+.guild-note {
+  margin: 0;
+  padding: 14px 18px;
+  color: rgba(255,255,255,0.42);
+  font-family: var(--mono);
+  font-size: 8px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.inventory-layout {
+  display: grid;
+  grid-template-columns: minmax(230px, 0.85fr) 1.4fr;
+  gap: 1px;
+  background: var(--line);
+}
+
+.equipped-panel,
+.inventory-slots {
+  background: #080c13;
+}
+
+.equipped-panel {
+  position: relative;
+  min-height: 320px;
+  padding: 26px;
+  overflow: hidden;
+}
+
+.equipped-panel strong,
+.equipped-panel > span {
+  position: relative;
+  z-index: 1;
+  display: block;
+}
+
+.equipped-panel strong {
+  margin-top: 10px;
+  font-family: var(--serif);
+  font-size: 24px;
+  font-weight: 400;
+}
+
+.equipped-panel > span {
+  margin-top: 6px;
+  color: rgba(255,255,255,0.4);
+  font-family: var(--mono);
+  font-size: 8px;
+  text-transform: uppercase;
+}
+
+.equipment-rune {
+  position: absolute;
+  right: 22px;
+  bottom: -70px;
+  color: rgba(var(--accent-rgb),0.12);
+  font-family: var(--serif);
+  font-size: 260px;
+  line-height: 1;
+}
+
+.inventory-slots {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 1px;
+  background: var(--line);
+}
+
+.inventory-slots > span {
+  display: grid;
+  align-content: center;
+  min-height: 159px;
+  padding: 18px;
+  background: #080c13;
+}
+
+.inventory-slots i {
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-style: normal;
+}
+
+.inventory-slots b,
+.inventory-slots small {
+  display: block;
+}
+
+.inventory-slots b {
+  margin-top: 12px;
+  font-family: var(--serif);
+  font-size: 17px;
+  font-weight: 400;
+}
+
+.inventory-slots small {
+  margin-top: 4px;
+  color: rgba(255,255,255,0.35);
+  font-size: 9px;
+}
+
+.inventory-slots .empty {
+  color: rgba(255,255,255,0.28);
+}
+
+.inventory-footer {
+  display: flex;
+  justify-content: space-between;
+  padding: 13px 18px;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 8px;
+  text-transform: uppercase;
+}
+
+.merchant-card {
+  width: min(760px, calc(100vw - 40px));
+  background:
+    linear-gradient(135deg, rgba(27, 26, 23, 0.98), rgba(12, 18, 20, 0.98)),
+    radial-gradient(circle at 18% 10%, rgba(190, 144, 66, 0.16), transparent 45%);
+}
+
+.merchant-balance,
+.merchant-stock article,
+.merchant-footnote {
+  border: 1px solid rgba(215, 189, 135, 0.2);
+  background: rgba(255, 249, 225, 0.035);
+}
+
+.merchant-balance {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+
+.merchant-balance span,
+.merchant-stock small,
+.merchant-footnote {
+  color: rgba(231, 221, 195, 0.64);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.merchant-stock {
+  display: grid;
+  gap: 10px;
+}
+
+.merchant-stock article {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 24px;
+  padding: 16px;
+}
+
+.merchant-stock strong,
+.merchant-stock p {
+  display: block;
+}
+
+.merchant-stock p {
+  margin: 5px 0 0;
+  color: rgba(236, 230, 213, 0.72);
+}
+
+.merchant-stock button {
+  min-width: 126px;
+  padding: 11px 14px;
+  border: 1px solid rgba(219, 169, 74, 0.52);
+  background: rgba(153, 99, 33, 0.24);
+  color: #f5dfad;
+}
+
+.merchant-stock button:disabled {
+  opacity: 0.38;
+}
+
+.merchant-footnote {
+  display: block;
+  margin-top: 12px;
+  padding: 12px 16px;
+  font-size: 10px;
 }
 
 .controls-grid {

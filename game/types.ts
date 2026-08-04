@@ -42,6 +42,7 @@ export type InputAction =
   | "jump"
   | "dodge"
   | "attack"
+  | "heavyAttack"
   | "block"
   | "interact"
   | "vehicle"
@@ -73,9 +74,10 @@ export interface EnvironmentSettings {
   waterLevel: number;
 }
 
-export type SettlementKind = "city" | "port";
+export type SettlementKind = "city" | "port" | "village";
 export type LandmarkKind =
   | SettlementKind
+  | "lake"
   | "dungeon"
   | "discovery"
   | "road"
@@ -109,7 +111,27 @@ export interface ActorSpawnDefinition {
   homeLandmark: string;
   dialogue: string[];
   questTarget?: string;
+  scheduleProfile?: ActorScheduleProfile;
+  roamingRadius?: number;
 }
+
+export type ActorScheduleProfile =
+  | "civic"
+  | "devotional"
+  | "market"
+  | "harbor"
+  | "rural"
+  | "watch";
+
+export type ActorScheduleActivity =
+  | "work"
+  | "travel"
+  | "meal"
+  | "market"
+  | "worship"
+  | "tavern"
+  | "shelter"
+  | "rest";
 
 export type AnimalSpecies =
   | "horse"
@@ -190,13 +212,121 @@ export interface QuestState {
   rewardedKeys: string[];
 }
 
+export type GuildId = "lantern-company" | "salt-ledger";
+export type GuildRank =
+  | "ash"
+  | "iron"
+  | "silver"
+  | "gilt"
+  | "licensed"
+  | "favored";
+
+export interface GuildDefinition {
+  id: GuildId;
+  name: string;
+  description: string;
+  ranks: GuildRank[];
+  starterMissionId: string;
+  headquarters: string;
+}
+
+export type MissionStatus = "locked" | "active" | "completed";
+
+export interface MissionReward {
+  currency: number;
+  reputation: number;
+  items: InventoryStack[];
+}
+
+export interface MissionDefinition {
+  id: string;
+  guildId: GuildId;
+  title: string;
+  description: string;
+  prerequisites: string[];
+  objectives: QuestObjective[];
+  reward: MissionReward;
+}
+
+export interface MissionState {
+  id: string;
+  status: MissionStatus;
+  completedObjectives: string[];
+  rewarded: boolean;
+}
+
+export type InventoryItemCategory =
+  | "consumable"
+  | "material"
+  | "quest"
+  | "equipment";
+
+export interface InventoryItem {
+  id: string;
+  name: string;
+  description: string;
+  category: InventoryItemCategory;
+  maxStack: number;
+  value: number;
+}
+
+export interface InventoryStack {
+  itemId: string;
+  quantity: number;
+}
+
+export interface VendorStockItem extends InventoryStack {
+  price: number;
+}
+
+export interface VendorDefinition {
+  id: string;
+  name: string;
+  actorId: string;
+  settlementId: string;
+  stock: VendorStockItem[];
+  priceModifier: number;
+}
+
+export interface GuildProgress {
+  rank: GuildRank;
+  reputation: number;
+  completedMissions: string[];
+}
+
+export interface PlayerProgression {
+  currency: number;
+  inventory: InventoryStack[];
+  vendorStock: Record<string, InventoryStack[]>;
+  guilds: Record<GuildId, GuildProgress>;
+  missions: Record<string, MissionState>;
+  weaponTier: 1 | 2 | 3;
+  armorTier: 1 | 2 | 3;
+}
+
+export type ContextualFocusKind =
+  | "objective"
+  | "mission"
+  | "actor"
+  | "vendor"
+  | "interior"
+  | "vehicle";
+
+export interface ContextualFocus {
+  kind: ContextualFocusKind;
+  id: string;
+  action: "interact" | "vehicle";
+  label: string;
+  distance: number;
+}
+
 export interface ActorState {
   id: string;
   name: string;
   role: ActorRole;
   position: Vec3State;
   yaw: number;
-  schedule: "work" | "travel" | "rest";
+  schedule: ActorScheduleActivity;
   navigationState: "idle" | "walking" | "speaking";
   dialogueIndex: number;
   persistenceKey: string;
@@ -300,8 +430,11 @@ export interface GameState {
   elapsed: number;
   objective: string;
   prompt: string;
+  contextPrompt: string;
   dialogue: string;
+  interactionFocus: ContextualFocus | null;
   quest: QuestState;
+  progression: PlayerProgression;
   discoveries: string[];
   actors: ActorState[];
   animals: AnimalState[];
@@ -332,6 +465,27 @@ export interface SavedGameV2 {
   playerYaw: number;
   checkpoint: CheckpointState;
   quest: QuestState;
+  discoveries: string[];
+  vehicles: VehicleState[];
+  health: number;
+  score: number;
+  elapsed: number;
+  preferences: {
+    preset: QualityPreset;
+    masterVolume: number;
+    mouseSensitivity: number;
+  };
+}
+
+export interface SavedGameV3 {
+  version: 3;
+  savedAt: number;
+  region: RegionId;
+  player: Vec3State;
+  playerYaw: number;
+  checkpoint: CheckpointState;
+  quest: QuestState;
+  progression: PlayerProgression;
   discoveries: string[];
   vehicles: VehicleState[];
   health: number;

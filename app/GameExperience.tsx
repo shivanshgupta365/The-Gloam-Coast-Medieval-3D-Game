@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createQualitySettings, emptyPerformance } from "@/game/quality";
-import { parseSave, SAVE_KEY } from "@/game/save";
+import { getBrowserStorage, loadSavedGame } from "@/game/save";
 import { createInitialState } from "@/game/simulation";
 import type { GloamCoastEngine } from "@/game/engine";
 import type {
@@ -11,7 +11,26 @@ import type {
   QualityPreset,
   RegionId,
 } from "@/game/types";
-import { MAIN_QUEST, SETTLEMENTS } from "@/game/world-data";
+import {
+  DUNGEONS,
+  GUILDS,
+  GUILD_MISSIONS,
+  INVENTORY_ITEMS,
+  LAKES,
+  MAIN_QUEST,
+  SETTLEMENTS,
+  VENDORS,
+  WORLD_BOUNDS,
+} from "@/game/world-data";
+
+type OverlayId =
+  | "graphics"
+  | "journal"
+  | "map"
+  | "guilds"
+  | "inventory"
+  | "merchant"
+  | "controls";
 
 const initialSnapshot: GameSnapshot = {
   ...createInitialState(),
@@ -41,6 +60,19 @@ function formatTime(seconds: number) {
   return `${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`;
 }
 
+function mapPosition(position: { x: number; z: number }) {
+  const width = WORLD_BOUNDS.maxX - WORLD_BOUNDS.minX;
+  const depth = WORLD_BOUNDS.maxZ - WORLD_BOUNDS.minZ;
+  return {
+    left: `${((position.x - WORLD_BOUNDS.minX) / width) * 100}%`,
+    top: `${((position.z - WORLD_BOUNDS.minZ) / depth) * 100}%`,
+  };
+}
+
+const inventoryDefinitions = new Map(
+  INVENTORY_ITEMS.map((item) => [item.id, item]),
+);
+
 export function GameExperience() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<GloamCoastEngine | null>(null);
@@ -51,18 +83,31 @@ export function GameExperience() {
   const [notice, setNotice] = useState("");
   const [hasSave, setHasSave] = useState(() => {
     if (typeof window === "undefined") return false;
-    return Boolean(parseSave(window.localStorage.getItem(SAVE_KEY) ?? ""));
+    const storage = getBrowserStorage();
+    return Boolean(storage && loadSavedGame(storage));
   });
-  const [labOpen, setLabOpen] = useState(false);
-  const [controlsOpen, setControlsOpen] = useState(false);
-  const [journalOpen, setJournalOpen] = useState(false);
-  const [mobile] = useState(
+  const [overlay, setOverlay] = useState<OverlayId | null>(null);
+  const [mobile, setMobile] = useState(
     () =>
       typeof window !== "undefined" &&
       (window.matchMedia("(pointer: coarse)").matches ||
         window.innerWidth < 820),
   );
   const [backendLabel, setBackendLabel] = useState("Surveying the coast");
+
+  useEffect(() => {
+    const pointerQuery = window.matchMedia("(pointer: coarse)");
+    const updateMode = () => {
+      setMobile(pointerQuery.matches || window.innerWidth < 820);
+    };
+    updateMode();
+    pointerQuery.addEventListener("change", updateMode);
+    window.addEventListener("resize", updateMode, { passive: true });
+    return () => {
+      pointerQuery.removeEventListener("change", updateMode);
+      window.removeEventListener("resize", updateMode);
+    };
+  }, []);
 
   useEffect(() => {
     const isMobile =
@@ -107,7 +152,10 @@ export function GameExperience() {
           return;
         }
         engineRef.current = engine;
-        if (isMobile) engine.startCinematicTour();
+        if (isMobile) {
+          engine.setQuality("performance", false);
+          engine.startCinematicTour();
+        }
       } catch (cause) {
         const message =
           cause instanceof Error ? cause.message : "Unknown graphics error";
@@ -131,10 +179,45 @@ export function GameExperience() {
   }, []);
 
   useEffect(() => {
-    engineRef.current?.setInputBlocked(
-      labOpen || controlsOpen || journalOpen,
-    );
-  }, [labOpen, controlsOpen, journalOpen]);
+    engineRef.current?.setInputBlocked(overlay !== null);
+  }, [overlay]);
+
+  useEffect(() => {
+    if (!overlay) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.code !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOverlay(null);
+    };
+    window.addEventListener("keydown", closeOnEscape, { capture: true });
+    return () =>
+      window.removeEventListener("keydown", closeOnEscape, { capture: true });
+  }, [overlay]);
+
+  useEffect(() => {
+    if (overlay || snapshot.phase !== "playing") return;
+    const openVendor = (event: KeyboardEvent) => {
+      if (event.code !== "KeyE" || snapshot.interactionFocus?.kind !== "vendor") {
+        return;
+      }
+      event.preventDefault();
+      setOverlay("merchant");
+    };
+    window.addEventListener("keydown", openVendor, { capture: true });
+    return () =>
+      window.removeEventListener("keydown", openVendor, { capture: true });
+  }, [overlay, snapshot.interactionFocus, snapshot.phase]);
+
+  useEffect(() => {
+    if (loading || !engineRef.current) return;
+    if (mobile) {
+      engineRef.current.setQuality("performance", false);
+      engineRef.current.startCinematicTour();
+    } else {
+      engineRef.current.stopCinematicTour();
+    }
+  }, [loading, mobile]);
 
   const completedObjectives = snapshot.quest.completedObjectives.length;
   const totalObjectives = useMemo(
@@ -146,6 +229,10 @@ export function GameExperience() {
     [],
   );
   const stage = MAIN_QUEST[snapshot.quest.stageIndex];
+  const activeVendor =
+    snapshot.interactionFocus?.kind === "vendor"
+      ? VENDORS.find((vendor) => vendor.id === snapshot.interactionFocus?.id)
+      : undefined;
   const isMenu = snapshot.phase === "menu";
   const showHud =
     !mobile &&
@@ -163,7 +250,7 @@ export function GameExperience() {
         ref={canvasRef}
         className="game-canvas"
         tabIndex={0}
-        aria-label="Dreamer The Gloam Coast 3D medieval adventure"
+        aria-label="The Gloam Coast 3D medieval adventure"
         data-testid="game-canvas"
       />
 
@@ -175,7 +262,7 @@ export function GameExperience() {
           <span />
         </div>
         <div>
-          <p>Dreamer</p>
+          <p>A dark medieval investigation</p>
           <strong>The Gloam Coast</strong>
         </div>
       </header>
@@ -196,8 +283,8 @@ export function GameExperience() {
           <p className="eyebrow">Waking the kingdom</p>
           <h1>The Gloam Coast</h1>
           <p className="loading-copy">
-            Raising cathedral walls, charting the tide and lighting the roads
-            between five settlements.
+            Raising cathedral walls, opening guild halls and lighting the roads
+            between nine settlements.
           </p>
           <div className="loading-track">
             <span style={{ width: `${loadProgress}%` }} />
@@ -255,7 +342,7 @@ export function GameExperience() {
               onClick={() => engineRef.current?.startCinematicTour()}
               data-testid="cinematic-tour"
             >
-              Watch 90-second world tour
+              Watch 120-second world tour
             </button>
           </div>
           <div className="realm-preview-row gloam-preview-row">
@@ -276,13 +363,13 @@ export function GameExperience() {
             <article>
               <span className="realm-swatch dungeon-swatch" />
               <div>
-                <small>03</small>
-                <strong>Dungeons</strong>
+                <small>04</small>
+                <strong>Villages</strong>
               </div>
             </article>
           </div>
           <p className="menu-footnote">
-            Desktop · keyboard + mouse · device-local save · 30–45 minutes
+            Desktop · keyboard + mouse · device-local save · ten-chapter campaign
           </p>
         </section>
       )}
@@ -308,7 +395,7 @@ export function GameExperience() {
         <>
           <section className="objective-card" data-testid="objective-card">
             <div className="objective-index">
-              {String(Math.min(7, snapshot.quest.stageIndex + 1)).padStart(
+              {String(Math.min(MAIN_QUEST.length, snapshot.quest.stageIndex + 1)).padStart(
                 2,
                 "0",
               )}
@@ -384,7 +471,7 @@ export function GameExperience() {
               {snapshot.travelMode !== "foot"
                 ? `${snapshot.travelMode.toUpperCase()} · `
                 : ""}
-              {snapshot.prompt}
+              {snapshot.contextPrompt || snapshot.prompt}
             </span>
           </div>
 
@@ -401,8 +488,14 @@ export function GameExperience() {
             <span>
               <kbd>J</kbd> strike
             </span>
-            <button onClick={() => setJournalOpen(true)}>Journal</button>
-            <button onClick={() => setControlsOpen(true)}>Controls</button>
+            <span>
+              <kbd>K</kbd> heavy
+            </span>
+            <button onClick={() => setOverlay("map")}>Map</button>
+            <button onClick={() => setOverlay("journal")}>Journal</button>
+            <button onClick={() => setOverlay("guilds")}>Guilds</button>
+            <button onClick={() => setOverlay("inventory")}>Pack</button>
+            <button onClick={() => setOverlay("controls")}>Controls</button>
           </div>
         </>
       )}
@@ -448,7 +541,16 @@ export function GameExperience() {
           </button>
           <button
             className="secondary-button"
-            onClick={() => engineRef.current?.startNewCampaign()}
+            onClick={() => {
+              if (
+                window.confirm(
+                  "Begin a new investigation and overwrite the current local checkpoint?",
+                )
+              ) {
+                engineRef.current?.startNewCampaign();
+                setHasSave(true);
+              }
+            }}
           >
             Start new campaign
           </button>
@@ -489,9 +591,13 @@ export function GameExperience() {
 
       {!loading && !mobile && (
         <button
-          className={`lab-toggle ${labOpen ? "active" : ""}`}
-          onClick={() => setLabOpen((current) => !current)}
-          aria-expanded={labOpen}
+          className={`lab-toggle ${overlay === "graphics" ? "active" : ""}`}
+          onClick={() =>
+            setOverlay((current) =>
+              current === "graphics" ? null : "graphics",
+            )
+          }
+          aria-expanded={overlay === "graphics"}
           data-testid="graphics-lab-toggle"
         >
           <span className="lab-icon" aria-hidden="true">
@@ -502,14 +608,14 @@ export function GameExperience() {
         </button>
       )}
 
-      {labOpen && !mobile && (
+      {overlay === "graphics" && !mobile && (
         <aside className="graphics-lab" data-testid="graphics-lab">
           <header>
             <div>
               <small>Live kingdom telemetry</small>
               <h2>Graphics lab</h2>
             </div>
-            <button aria-label="Close graphics lab" onClick={() => setLabOpen(false)}>
+            <button aria-label="Close graphics lab" onClick={() => setOverlay(null)}>
               ×
             </button>
           </header>
@@ -577,15 +683,69 @@ export function GameExperience() {
         </aside>
       )}
 
-      {journalOpen && (
+      {overlay === "map" && (
+        <section
+          className="controls-modal atlas-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Kingdom map"
+        >
+          <div className="controls-card atlas-card">
+            <header>
+              <div>
+                <small>Roads, ports and sworn halls</small>
+                <h2>Kingdom atlas</h2>
+              </div>
+              <button onClick={() => setOverlay(null)} aria-label="Close map">
+                ×
+              </button>
+            </header>
+            <div className="parchment-map" data-testid="kingdom-map">
+              <div className="map-coast" aria-hidden="true" />
+              <div className="map-road king-road-map" aria-hidden="true" />
+              <div className="map-road salt-road-map" aria-hidden="true" />
+              {[...SETTLEMENTS, ...DUNGEONS, ...LAKES].map((site) => (
+                <span
+                  key={site.id}
+                  className={`map-marker marker-${site.kind} ${
+                    snapshot.currentLocation === site.name ? "current" : ""
+                  }`}
+                  style={mapPosition(site.position)}
+                  title={site.description}
+                >
+                  <i aria-hidden="true" />
+                  <b>{site.name}</b>
+                </span>
+              ))}
+              <span
+                className="map-player"
+                style={mapPosition(snapshot.player)}
+                aria-label={`Player near ${snapshot.currentLocation}`}
+              >
+                ◆
+              </span>
+            </div>
+            <footer className="atlas-legend">
+              <span><i className="legend-city" /> City</span>
+              <span><i className="legend-port" /> Port</span>
+              <span><i className="legend-village" /> Village</span>
+              <span><i className="legend-dungeon" /> Dungeon</span>
+              <span><i className="legend-lake" /> Lake</span>
+              <b>{snapshot.currentLocation}</b>
+            </footer>
+          </div>
+        </section>
+      )}
+
+      {overlay === "journal" && (
         <section className="controls-modal journal-modal" role="dialog" aria-modal="true">
           <div className="controls-card journal-card">
             <header>
               <div>
-                <small>Seven-stage investigation</small>
+                <small>Coastward investigation</small>
                 <h2>Coastward journal</h2>
               </div>
-              <button onClick={() => setJournalOpen(false)} aria-label="Close journal">×</button>
+              <button onClick={() => setOverlay(null)} aria-label="Close journal">×</button>
             </header>
             <div className="journal-list">
               {MAIN_QUEST.map((quest, index) => (
@@ -613,19 +773,163 @@ export function GameExperience() {
             </div>
             <footer>
               <span>Discoveries {snapshot.discoveries.length}/5</span>
-              <span>Named residents 24</span>
+              <span>Settlements {SETTLEMENTS.length}</span>
               <span>Travel: {snapshot.travelMode}</span>
             </footer>
           </div>
         </section>
       )}
 
-      {controlsOpen && (
+      {overlay === "guilds" && (
+        <section
+          className="controls-modal guild-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Guild ledger"
+        >
+          <div className="controls-card guild-card">
+            <header>
+              <div>
+                <small>Contracts and reputation</small>
+                <h2>Guild ledger</h2>
+              </div>
+              <button onClick={() => setOverlay(null)} aria-label="Close guild ledger">×</button>
+            </header>
+            <div className="guild-grid">
+              {GUILDS.map((guild, index) => {
+                const progress = snapshot.progression.guilds[guild.id];
+                const mission = GUILD_MISSIONS.find(
+                  (entry) => entry.guildId === guild.id &&
+                    snapshot.progression.missions[entry.id]?.status !== "completed",
+                );
+                const missionState = mission
+                  ? snapshot.progression.missions[mission.id]
+                  : undefined;
+                return (
+                  <article key={guild.id} className={index === 0 ? "lantern-guild" : "ledger-guild"}>
+                    <span className="guild-sigil">{index === 0 ? "✦" : "◈"}</span>
+                    <small>{index === 0 ? "Adventurers’ Guild" : "Merchant Guild"}</small>
+                    <h3>{guild.name}</h3>
+                    <p>{guild.description}</p>
+                    <footer>
+                      <b>{progress.rank} rank · {progress.reputation} reputation</b>
+                      <span>
+                        {mission
+                          ? `${missionState?.status ?? "locked"} · ${mission.title}`
+                          : "All available contracts complete"}
+                      </span>
+                    </footer>
+                  </article>
+                );
+              })}
+            </div>
+            <p className="guild-note">
+              Speak with a guild steward or inspect a contract board to accept work.
+            </p>
+          </div>
+        </section>
+      )}
+
+      {overlay === "inventory" && (
+        <section
+          className="controls-modal inventory-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Knight inventory"
+        >
+          <div className="controls-card inventory-card">
+            <header>
+              <div><small>Field equipment</small><h2>Travel pack</h2></div>
+              <button onClick={() => setOverlay(null)} aria-label="Close inventory">×</button>
+            </header>
+            <div className="inventory-layout">
+              <article className="equipped-panel">
+                <small>Equipped</small>
+                <strong>Coastward longsword</strong>
+                <span>Tempered steel · upgrade {snapshot.progression.weaponTier}</span>
+                <div className="equipment-rune" aria-hidden="true">†</div>
+              </article>
+              <div className="inventory-slots">
+                {snapshot.progression.inventory.map((stack) => {
+                  const item = inventoryDefinitions.get(stack.itemId);
+                  return (
+                    <span key={stack.itemId}>
+                      <i>{String(stack.quantity).padStart(2, "0")}</i>
+                      <b>{item?.name ?? stack.itemId}</b>
+                      <small>{item?.description ?? "Field supply"}</small>
+                    </span>
+                  );
+                })}
+                {Array.from({ length: Math.max(1, 4 - snapshot.progression.inventory.length) }, (_, index) => (
+                  <span className="empty" key={`empty-${index}`}>
+                    <i>—</i><b>Empty slot</b><small>Travel light</small>
+                  </span>
+                ))}
+              </div>
+            </div>
+            <footer className="inventory-footer">
+              <span>{snapshot.progression.currency.toLocaleString()} crowns</span>
+              <b>Armour tier {snapshot.progression.armorTier}</b>
+            </footer>
+          </div>
+        </section>
+      )}
+
+      {overlay === "merchant" && activeVendor && (
+        <section
+          className="controls-modal merchant-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${activeVendor.name} merchant stock`}
+        >
+          <div className="controls-card merchant-card">
+            <header>
+              <div><small>Licensed trader</small><h2>{activeVendor.name}</h2></div>
+              <button onClick={() => setOverlay(null)} aria-label="Close merchant">×</button>
+            </header>
+            <div className="merchant-balance">
+              <span>Your purse</span>
+              <strong>{snapshot.progression.currency.toLocaleString()} crowns</strong>
+            </div>
+            <div className="merchant-stock">
+              {activeVendor.stock.map((entry) => {
+                const item = inventoryDefinitions.get(entry.itemId);
+                const quantity = snapshot.progression.vendorStock[activeVendor.id]?.find(
+                  (stock) => stock.itemId === entry.itemId,
+                )?.quantity ?? 0;
+                const price = Math.max(1, Math.round(entry.price * activeVendor.priceModifier));
+                return (
+                  <article key={entry.itemId}>
+                    <div>
+                      <small>{item?.category ?? "supply"} · {quantity} in stock</small>
+                      <strong>{item?.name ?? entry.itemId}</strong>
+                      <p>{item?.description}</p>
+                    </div>
+                    <button
+                      disabled={quantity <= 0 || snapshot.progression.currency < price}
+                      onClick={() =>
+                        engineRef.current?.purchaseFromVendor(activeVendor.id, entry.itemId)
+                      }
+                    >
+                      {quantity <= 0 ? "Sold out" : `${price} crowns`}
+                    </button>
+                  </article>
+                );
+              })}
+            </div>
+            <footer className="merchant-footnote">
+              Stock and purchases persist in SavedGameV3.
+            </footer>
+          </div>
+        </section>
+      )}
+
+      {overlay === "controls" && (
         <section className="controls-modal" role="dialog" aria-modal="true">
           <div className="controls-card">
             <header>
               <div><small>Input map</small><h2>Controls</h2></div>
-              <button onClick={() => setControlsOpen(false)} aria-label="Close controls">×</button>
+              <button onClick={() => setOverlay(null)} aria-label="Close controls">×</button>
             </header>
             <div className="controls-grid">
               <span><kbd>W A S D</kbd><b>Move / steer / helm</b></span>
@@ -636,9 +940,9 @@ export function GameExperience() {
               <span><kbd>E</kbd><b>Interact / speak</b></span>
               <span><kbd>F</kbd><b>Mount / dismount / helm</b></span>
               <span><kbd>J</kbd><b>Sword strike</b></span>
+              <span><kbd>K</kbd><b>Heavy sword strike</b></span>
               <span><kbd>Right click</kbd><b>Block</b></span>
               <span><kbd>P</kbd><b>Photo mode</b></span>
-              <span><kbd>R</kbd><b>New campaign</b></span>
               <span><kbd>Esc</kbd><b>Pause</b></span>
             </div>
           </div>
